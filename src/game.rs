@@ -2163,13 +2163,56 @@ fn url_encode_component(s: &str) -> String {
     out
 }
 
-/// Replace the room's pinned-messages list with just `event_id`.
-/// Sending a single-element list atomically unpins all prior messages.
+/// Pin `event_id`, the game's message of the moment, in place of the game's earlier ones: the
+/// room's list as the server has it now, without the bot's own pins, then `event_id`. What
+/// people pinned stays. Nothing changes when the list cannot be read (it is never replaced
+/// blind).
 async fn set_pinned(room: &Room, event_id: &OwnedEventId) {
-    let content = RoomPinnedEventsEventContent::new(vec![event_id.clone()]);
+    let pinned = match room.load_pinned_events().await {
+        Ok(pinned) => pinned.unwrap_or_default(),
+        Err(e) => {
+            warn!("Not pinning {event_id}: could not read the room's pins: {e}");
+            return;
+        }
+    };
+    let bot = room.own_user_id().to_owned();
+    let mut ours = HashSet::new();
+    for pin in &pinned {
+        // a pin whose sender cannot be read is somebody else's: kept
+        let sender = room.event(pin, None).await.ok().and_then(|event| {
+            event
+                .raw()
+                .get_field::<matrix_sdk::ruma::OwnedUserId>("sender")
+                .ok()
+                .flatten()
+        });
+        if sender.as_ref() == Some(&bot) {
+            ours.insert(pin.clone());
+        }
+    }
+    let wanted = pins_with(&pinned, &ours, event_id);
+    if wanted == pinned {
+        return;
+    }
+    let content = RoomPinnedEventsEventContent::new(wanted);
     if let Err(e) = room.send_state_event(content).await {
         warn!("Failed to pin message {event_id}: {e}");
     }
+}
+
+/// The room's pins after pinning `new`: `pinned` without `ours` (the bot's earlier game
+/// messages) and without `new`, then `new`.
+fn pins_with(
+    pinned: &[OwnedEventId],
+    ours: &HashSet<OwnedEventId>,
+    new: &OwnedEventId,
+) -> Vec<OwnedEventId> {
+    pinned
+        .iter()
+        .filter(|e| !ours.contains(*e) && *e != new)
+        .cloned()
+        .chain(std::iter::once(new.clone()))
+        .collect()
 }
 
 fn display_name<'a>(names: &'a HashMap<String, String>, uid: &'a str) -> &'a str {
@@ -2790,6 +2833,29 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
 mod tests {
     use super::*;
     use crate::duels::{score_image, standings, Entry};
+
+    #[test]
+    fn pinning_the_games_message_keeps_everyone_elses_pins() {
+        let id = |s: &str| OwnedEventId::try_from(s).unwrap();
+        let (house_rules, old_game, notice) = (id("$rules:x"), id("$game1:x"), id("$notice:x"));
+        let new_game = id("$game2:x");
+        let ours = HashSet::from([old_game.clone()]);
+        let pinned = [house_rules.clone(), old_game.clone(), notice.clone()];
+        assert_eq!(
+            pins_with(&pinned, &ours, &new_game),
+            [house_rules.clone(), notice.clone(), new_game.clone()]
+        );
+        // pinned already: once, at the end
+        assert_eq!(
+            pins_with(
+                &[new_game.clone(), house_rules.clone()],
+                &HashSet::new(),
+                &new_game
+            ),
+            [house_rules, new_game.clone()]
+        );
+        assert_eq!(pins_with(&[], &HashSet::new(), &new_game), [new_game]);
+    }
 
     #[test]
     fn an_image_in_a_plain_room_has_its_url_caption_and_info() {
