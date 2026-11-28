@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::{Datelike as _, TimeZone as _, Timelike as _};
 use chrono_tz::Tz;
 use matrix_sdk::ruma::OwnedUserId;
-use mxbot_common::matrix_sdk;
+use mxbot_common::{format::Text, matrix_sdk};
 use tracing::error;
 
 use crate::{
@@ -13,10 +13,29 @@ use crate::{
     BotContext,
 };
 
-pub async fn handle(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<String>> {
+/// The answer to a command: the bot's own markup (raw MXIDs in it are pills), with what a
+/// player typed shown as text.
+pub async fn handle(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<Text>> {
     let cmd = body.split_whitespace().next().unwrap_or("").to_lowercase();
+    if cmd == "!lang" {
+        return cmd_lang(ctx, sender, body).await;
+    }
+    Ok(bot_reply(ctx, sender, body, &cmd).await?.map(bot_text))
+}
 
-    match cmd.as_str() {
+/// A reply of the bot's words and values it formed (counts, times, raw MXIDs, its own lists).
+/// The admin commands echo an argument they could not read in it.
+pub fn bot_text(reply: String) -> Text {
+    Text::new().trusted_markup(reply)
+}
+
+async fn bot_reply(
+    ctx: &BotContext,
+    sender: &OwnedUserId,
+    body: &str,
+    cmd: &str,
+) -> Result<Option<String>> {
+    match cmd {
         "!startgeo" | "!geoguessr" => cmd_startgeo(ctx, sender).await,
         "!cancelgeo" => cmd_cancelgeo(ctx, sender, body).await,
         "!schedulegeo" => cmd_schedulegeo(ctx, sender, body).await,
@@ -30,7 +49,6 @@ pub async fn handle(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Resul
         "!countries" => cmd_countries(ctx).await,
         "!gameinfo" => cmd_gameinfo(ctx).await,
         "!fastest" => cmd_fastest(ctx).await,
-        "!lang" => cmd_lang(ctx, sender, body).await,
         "!help" => Ok(Some(help_text())),
         _ => Ok(None),
     }
@@ -926,7 +944,7 @@ async fn cmd_gameinfo(ctx: &BotContext) -> Result<Option<String>> {
 
 // ── !lang ─────────────────────────────────────────────────────────────────────
 
-async fn cmd_lang(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<String>> {
+async fn cmd_lang(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<Text>> {
     let arg = body.split_whitespace().nth(1).unwrap_or("").trim();
 
     if arg.is_empty() {
@@ -939,10 +957,10 @@ async fn cmd_lang(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<
             .cloned()
             .unwrap_or_else(|| "en".to_owned());
         let label = game::lang_label(&current);
-        return Ok(Some(format!(
+        return Ok(Some(bot_text(format!(
             "🌐 Your language: **{current}** ({label})\n\
              ✏️ Change it with !lang <flag> or !lang <code>, e.g. !lang 🇩🇪 or !lang de"
-        )));
+        ))));
     }
 
     // Try as a flag emoji, then as a BCP-47 code.
@@ -951,10 +969,12 @@ async fn cmd_lang(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<
     } else if let Some(l) = game::text_code_to_lang(&arg.to_lowercase()) {
         l
     } else {
-        return Ok(Some(format!(
-            "🤔 Unknown language «{arg}»\n\
-             💡 Use !lang <flag> or !lang <code>, e.g. !lang 🇩🇪 or !lang de"
-        )));
+        // what they typed, as text
+        let text = Text::new()
+            .markup("🤔 Unknown language «")
+            .push(arg)
+            .markup("»\n💡 Use !lang <flag> or !lang <code>, e.g. !lang 🇩🇪 or !lang de");
+        return Ok(Some(text));
     };
 
     let label = game::lang_label(lang);
@@ -966,9 +986,9 @@ async fn cmd_lang(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<
         st.save(&ctx.state_path).await?;
     }
 
-    Ok(Some(format!(
+    Ok(Some(bot_text(format!(
         "✅ Language set to **{lang}** ({label}).\n🗺️ Your guess locations now appear in {label}."
-    )))
+    ))))
 }
 
 // ── !help ─────────────────────────────────────────────────────────────────────
@@ -1110,5 +1130,24 @@ mod tests {
         let start = month_start_utc(tz, local_now);
 
         assert_eq!(start.to_rfc3339(), "2025-12-31T23:00:00+00:00");
+    }
+
+    #[test]
+    fn an_unknown_language_is_echoed_as_text() {
+        // one token, as !lang takes it; the comma ends the MXID for mentionify
+        let eve = "@eve:example.org,";
+        let text = Text::new()
+            .markup("🤔 Unknown language «")
+            .push(eve)
+            .markup("»\n💡 Use !lang <flag> or !lang <code>, e.g. !lang 🇩🇪 or !lang de");
+        let sent = mxbot_common::format::Message::text(text).to_json(None);
+        assert_eq!(sent["m.mentions"], serde_json::json!({}));
+        assert!(!sent["formatted_body"]
+            .as_str()
+            .unwrap()
+            .contains("matrix.to"));
+        // main made the typed language a pill and notified eve
+        let was = mxbot_common::format::mentionify(&format!("🤔 Unknown language «{eve}»"));
+        assert!(was.mentions.is_some_and(|m| !m.user_ids.is_empty()));
     }
 }

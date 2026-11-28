@@ -2,28 +2,20 @@
 
 use mxbot_common::matrix_sdk;
 use mxbot_common::media;
-use mxbot_common::send::send_with_retry;
+use mxbot_common::{
+    format::{Message, Notify, Text},
+    pins::{self, PinOutcome, Pins},
+    send::{self, SendKey},
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use matrix_sdk::{
     ruma::{
-        events::{
-            reaction::ReactionEventContent,
-            relation::Annotation,
-            room::{
-                message::{
-                    ImageMessageEventContent, MessageType, ReplacementMetadata,
-                    RoomMessageEventContent,
-                },
-                pinned_events::RoomPinnedEventsEventContent,
-                ImageInfo, MediaSource,
-            },
-            Mentions,
+        events::room::{
+            message::{ImageMessageEventContent, MessageType, RoomMessageEventContent},
+            ImageInfo, MediaSource,
         },
-        // (ReactionEventContent and Annotation kept for join-phase reactions)
-        OwnedEventId,
-        OwnedUserId,
-        UInt,
+        OwnedEventId, OwnedUserId, UInt,
     },
     Client, Room,
 };
@@ -34,7 +26,7 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use crate::{
-    countries, format,
+    countries, outgoing,
     sources::GeoImage,
     state::{ActiveDmParticipant, ActiveRoundState, OpenGuess, PendingJoin, State},
     web::{GuessSession, GuessToken},
@@ -250,25 +242,14 @@ pub async fn start_round(
             format_duration(reminder_secs),
             flags_str,
         );
-        let mut join_content = format::mentionify(&join_msg);
-        join_content = join_content.add_mentions({
-            let mut m = Mentions::new();
-            m.room = true;
-            m
-        });
-        let join_event = send_with_retry(&room, join_content).await?;
+        let join_content = outgoing::markup(&join_msg).mention_room();
+        let join_event = send::post(&room, &join_content, &SendKey::fresh()).await?;
         let join_event_id = join_event.clone();
         set_pinned(&room, &join_event_id).await;
 
         // Bot primes the flag reactions so clients show them as tappable buttons.
-        for flag in JOIN_REACTION_FLAGS {
-            send_with_retry(
-                &room,
-                ReactionEventContent::new(Annotation::new(join_event_id.clone(), flag.to_string())),
-            )
-            .await
-            .ok();
-        }
+        let buttons = SendKey::new("geoguessr:join", &join_event_id);
+        mxbot_common::reaction::buttons(&room, &join_event_id, JOIN_REACTION_FLAGS, &buttons).await;
 
         // Register the join event so the reaction handler populates participants.
         {
@@ -321,9 +302,13 @@ pub async fn start_round(
         }
 
         if participants.is_empty() {
-            send_with_retry(&room, format::mentionify("😴 Nobody joined · skipping."))
-                .await
-                .ok();
+            send::post(
+                &room,
+                &outgoing::markup("😴 Nobody joined · skipping."),
+                &SendKey::fresh(),
+            )
+            .await
+            .ok();
             // Mark slot as done so we don't retry.
             if let Some(slot) = slot {
                 let today = chrono::Utc::now()
@@ -342,15 +327,18 @@ pub async fn start_round(
         let participant_list: Vec<String> = sorted.iter().map(|u| u.to_string()).collect();
         let participant_ids: Vec<OwnedUserId> = sorted.clone();
         let n = sorted.len();
-        send_with_retry(
+        send::post(
             &room,
-            format::mentionify(&format!(
-                "🌍 GeoGuessr starting now!\n👥 {} player{}: {}",
-                n,
-                if n == 1 { "" } else { "s" },
-                participant_list.join(", "),
-            ))
-            .add_mentions(Mentions::with_user_ids(participant_ids)),
+            &outgoing::with_players(
+                outgoing::markup(format!(
+                    "🌍 GeoGuessr starting now!\n👥 {} player{}: {}",
+                    n,
+                    if n == 1 { "" } else { "s" },
+                    participant_list.join(", "),
+                )),
+                participant_ids,
+            ),
+            &SendKey::fresh(),
         )
         .await
         .ok();
@@ -542,12 +530,13 @@ async fn abort_round_no_images(ctx: &BotContext, client: &Client, round_id: i64,
          after quality/dedup filtering; see preceding 'pop-time dedup' warnings for the reason(s)"
     );
     if let Some(r) = client.get_room(&ctx.room_id) {
-        send_with_retry(
+        send::post(
             &r,
-            format::mentionify(
+            &outgoing::markup(
                 "⚠️ Round aborted · no location with enough valid images was available. \
              An admin may need to run !prefetch or check the image source config.",
             ),
+            &SendKey::fresh(),
         )
         .await
         .ok();
@@ -578,11 +567,12 @@ async fn abort_guess_no_image(
     guess_num: u32,
     n_total: u32,
 ) {
-    send_with_retry(
+    send::post(
         room,
-        format::mentionify(&format!(
+        &outgoing::markup(format!(
             "⚠️ Guess {guess_num}/{n_total} skipped.\n📸 I couldn't send the image (see the logs).",
         )),
+        &SendKey::fresh(),
     )
     .await
     .ok();
@@ -717,16 +707,17 @@ async fn open_free_guess(
         } else {
             format!("📍 Context image ({}/{})", i + 1, n_imgs)
         };
-        let send_result = send_with_retry(
+        let send_result = send::post(
             room,
-            image_content_with_info(
+            &Message::content(image_content_with_info(
                 label,
                 media.source.clone(),
                 &media.mime,
                 media.w,
                 media.h,
                 media.size,
-            ),
+            )),
+            &SendKey::fresh(),
         )
         .await;
         match send_result {
@@ -792,7 +783,9 @@ async fn open_free_guess(
                     .collect::<Vec<_>>()
                     .join("  ·  ");
 
-                if let Ok(ev) = send_with_retry(room, format::mentionify(&links_line)).await {
+                if let Ok(ev) =
+                    send::post(room, &outgoing::markup(&links_line), &SendKey::fresh()).await
+                {
                     set_pinned(room, &ev).await;
                     links_event_id = Some(ev.clone());
                     store.sessions.insert(
@@ -826,7 +819,9 @@ async fn open_free_guess(
                 .collect::<Vec<_>>()
                 .join("  ·  ");
             drop(st);
-            send_with_retry(room, format::mentionify(&line)).await.ok();
+            send::post(room, &outgoing::markup(&line), &SendKey::fresh())
+                .await
+                .ok();
             HashMap::new()
         }
     } else {
@@ -836,20 +831,20 @@ async fn open_free_guess(
     // Countdown message: web mode shows just the timer (links message handles the rest),
     // otherwise show the !guess hint.
     let q_event = if !web_token_map.is_empty() {
-        send_with_retry(
+        send::post(
             room,
-            format::mentionify(&format!(
-                "🌍 Guess {guess_num}/{n_total} · ⏳ {timeout_str}",
-            )),
+            &outgoing::markup(format!("🌍 Guess {guess_num}/{n_total} · ⏳ {timeout_str}",)),
+            &SendKey::fresh(),
         )
         .await?
     } else {
-        send_with_retry(
+        send::post(
             room,
-            format::mentionify(&format!(
+            &outgoing::markup(format!(
                 "🌍 Guess {guess_num}/{n_total} · ⏳ {timeout_str}\n\
              📍 Where is this?\n💬 Type **!guess** with a city, a country or lat,lon",
             )),
+            &SendKey::fresh(),
         )
         .await?
     };
@@ -943,14 +938,15 @@ async fn resume_free_guess(
             }
         });
     let Some((open, prompt_event_id)) = open else {
-        send_with_retry(
+        send::post(
             room,
-            format::mentionify(&format!(
+            &outgoing::markup(format!(
                 "⚠️ I restarted mid-round.\n🔁 Replaying guess {}/{} with a fresh {} timer.",
                 ar.guess_num,
                 ar.total_guesses,
                 format_duration(ar.answer_timeout_secs),
             )),
+            &SendKey::fresh(),
         )
         .await
         .ok();
@@ -1000,7 +996,9 @@ async fn resume_free_guess(
             ar.guess_num, ar.total_guesses,
         )
     };
-    send_with_retry(room, format::mentionify(&note)).await.ok();
+    send::post(room, &outgoing::markup(&note), &SendKey::fresh())
+        .await
+        .ok();
     info!(
         "GeoGuessr guess {}/{}: resumed with {kept} guess(es), {remaining}s left",
         ar.guess_num, ar.total_guesses
@@ -1115,28 +1113,27 @@ async fn run_free_guess(
         let bar = time_bar(remaining, total_secs);
         let time_str = format_duration(remaining);
         let edit_msg = if web_links {
-            format::mentionify(&format!(
+            outgoing::markup(format!(
                 "🌍 Guess {guess_num}/{n_total} · ⏳ {time_str} {bar}",
             ))
         } else {
-            format::mentionify(&format!(
+            outgoing::markup(format!(
                 "🌍 Guess {guess_num}/{n_total} · ⏳ {time_str} {bar}\n\
                  📍 Where is this?\n💬 Type **!guess** with a city, a country or lat,lon",
             ))
         };
         if let Some(r) = client.get_room(&ctx.room_id) {
-            let edit =
-                edit_msg.make_replacement(ReplacementMetadata::new(q_event_id.clone(), None));
-            send_with_retry(&r, edit).await.ok();
+            // an edit as before: it notifies whom the text names (nobody: no MXIDs in it)
+            let edit = edit_msg.edit(&q_event_id, Notify::Everyone);
+            send::post(&r, &edit, &SendKey::fresh()).await.ok();
         }
     }
 
     if all_in {
         let final_msg = format!("🌍 Guess {guess_num}/{n_total} · ⚡ All guesses in!");
         if let Some(r) = client.get_room(&ctx.room_id) {
-            let edit = RoomMessageEventContent::text_plain(&final_msg)
-                .make_replacement(ReplacementMetadata::new(q_event_id.clone(), None));
-            send_with_retry(&r, edit).await.ok();
+            let edit = Message::plain(&final_msg).edit(&q_event_id, Notify::Everyone);
+            send::post(&r, &edit, &SendKey::fresh()).await.ok();
         }
     }
 
@@ -1318,7 +1315,8 @@ async fn post_reveal_free_guess(
 
     // ── Reverse-geocode each guess for human-readable labels ─────────────────
     // overview_entries: (uid, lat, lon, r, g, b, score, dist_km, mxc_url)
-    let mut guess_labels: Vec<String> = Vec::with_capacity(scored.len());
+    // (the place a guess was resolved to, its map): the place is a geocoder's answer
+    let mut guess_labels: Vec<(String, String)> = Vec::with_capacity(scored.len());
     let mut overview_entries: Vec<OverviewEntry<'_>> = Vec::with_capacity(scored.len());
     for (i, (uid, guess, dist, score)) in scored.iter().enumerate() {
         let (r, g, b) = crate::mapimage::player_color(i);
@@ -1340,7 +1338,7 @@ async fn post_reveal_free_guess(
         let label = crate::geocode::reverse_geocode(guess.lat, guess.lon, "en")
             .await
             .unwrap_or_else(|| format!("{:.2}, {:.2}", guess.lat, guess.lon));
-        guess_labels.push(format!("[{label}]({map_url})"));
+        guess_labels.push((label, map_url));
         overview_entries.push((
             uid.as_str(),
             guess.lat,
@@ -1367,27 +1365,30 @@ async fn post_reveal_free_guess(
     } else {
         "All guesses"
     };
-    let mut lines = vec![
-        format!(
-            "📍 **{}** [{header_map_label}]({})",
-            location_str, overview_url
-        ),
-        String::new(),
-    ];
-
+    let header = |url: &str| RevealLine::Header {
+        place: location_str.clone(),
+        label: header_map_label,
+        url: url.to_owned(),
+    };
+    let player_line =
+        |uid: &String, guess: Option<&(String, String)>, dist: f64| RevealLine::Player {
+            medal: place_medal(duels.get(uid).and_then(|r| r.place)),
+            uid: uid.clone(),
+            guess: guess.cloned(),
+            stats: reveal_stats(dist, duels.get(uid)),
+        };
+    let mut lines = vec![header(&overview_url), RevealLine::Blank];
     if scored.is_empty() {
-        lines.push("🤷 Nobody guessed.".to_owned());
+        lines.push(RevealLine::Bot("🤷 Nobody guessed.".to_owned()));
     } else {
-        for ((uid, _guess, dist, _score), guess_link) in scored.iter().zip(guess_labels.iter()) {
-            let medal = place_medal(duels.get(uid).and_then(|r| r.place));
-            let stats = reveal_stats(*dist, duels.get(uid));
-            lines.push(format!("{medal} {uid} · {guess_link} · {stats}"));
+        for ((uid, _guess, dist, _score), guess) in scored.iter().zip(guess_labels.iter()) {
+            lines.push(player_line(uid, Some(guess), *dist));
         }
     }
     if missed_count > 0 {
-        lines.push(missed_line(missed_count));
+        lines.push(RevealLine::Bot(missed_line(missed_count)));
     }
-    let text = lines.join("\n");
+    let (text_len, text) = reveal(&lines);
 
     // Matrix events have a 64 KB hard limit; body + formatted_body ≈ 2× text.
     // Tiers:
@@ -1399,30 +1400,21 @@ async fn post_reveal_free_guess(
     const MATRIX_SPLIT_THRESHOLD: usize = 28_000;
     // Name pills without notifications: players are watching the game, a
     // ping per player per guess is just noise.
-    let quiet = |text: &str| {
-        let mut content = format::mentionify(text);
-        content.mentions = Some(Mentions::new());
-        content
-    };
+    let quiet = |text: &Text| Message::text(text.clone()).quiet();
     if let Some(r) = client.get_room(&ctx.room_id) {
-        if text.len() <= MATRIX_SPLIT_THRESHOLD || scored.is_empty() {
-            send_with_retry(&r, quiet(&text)).await.ok();
+        if text_len <= MATRIX_SPLIT_THRESHOLD || scored.is_empty() {
+            send::post(&r, &quiet(&text), &SendKey::fresh()).await.ok();
         } else {
             // Build summary (overview URL + scores, no per-player map links).
-            let make_summary = |ov: &str| -> String {
-                let mut sl = vec![
-                    format!("📍 **{}** [{header_map_label}]({})", location_str, ov),
-                    String::new(),
-                ];
+            let make_summary = |ov: &str| {
+                let mut sl = vec![header(ov), RevealLine::Blank];
                 for (uid, _guess, dist, _score) in scored {
-                    let medal = place_medal(duels.get(uid).and_then(|r| r.place));
-                    let stats = reveal_stats(*dist, duels.get(uid));
-                    sl.push(format!("{medal} {uid} · {stats}"));
+                    sl.push(player_line(uid, None, *dist));
                 }
-                sl.join("\n")
+                reveal(&sl)
             };
             let summary = make_summary(&overview_url);
-            let summary = if summary.len() > MATRIX_SPLIT_THRESHOLD {
+            let (_, summary) = if summary.0 > MATRIX_SPLIT_THRESHOLD {
                 // Last resort: rebuild overview URL without avatars.
                 let stripped: Vec<OverviewEntry<'_>> = overview_entries
                     .iter()
@@ -1435,25 +1427,26 @@ async fn post_reveal_free_guess(
             } else {
                 summary
             };
-            send_with_retry(&r, quiet(&summary)).await.ok();
+            send::post(&r, &quiet(&summary), &SendKey::fresh())
+                .await
+                .ok();
 
             // Build all individual map links as one block of text.
-            let link_lines: Vec<String> = scored
+            let link_lines: Vec<RevealLine> = scored
                 .iter()
                 .zip(guess_labels.iter())
-                .map(|((uid, _guess, dist, _score), guess_link)| {
-                    let medal = place_medal(duels.get(uid).and_then(|r| r.place));
-                    let stats = reveal_stats(*dist, duels.get(uid));
-                    format!("{medal} {uid} · {guess_link} · {stats}")
-                })
+                .map(|((uid, _guess, dist, _score), guess)| player_line(uid, Some(guess), *dist))
                 .collect();
-            let links_text = link_lines.join("\n");
+            let (links_len, links_text) = reveal(&link_lines);
 
-            if links_text.len() <= MATRIX_SPLIT_THRESHOLD {
-                send_with_retry(&r, quiet(&links_text)).await.ok();
+            if links_len <= MATRIX_SPLIT_THRESHOLD {
+                send::post(&r, &quiet(&links_text), &SendKey::fresh())
+                    .await
+                    .ok();
             } else {
-                for line in &link_lines {
-                    send_with_retry(&r, quiet(line)).await.ok();
+                for line in link_lines {
+                    let (_, line) = reveal(&[line]);
+                    send::post(&r, &quiet(&line), &SendKey::fresh()).await.ok();
                 }
             }
         }
@@ -1515,9 +1508,12 @@ async fn post_reveal_free_guess(
         }
     };
     let label = format!("🗺️ Guess {guess_num}/{n_total} · {location_str}");
-    if let Err(e) = send_with_retry(
+    if let Err(e) = send::post(
         &r,
-        image_content_with_info(label, uploaded, &map_mime, w, h, size),
+        &Message::content(image_content_with_info(
+            label, uploaded, &map_mime, w, h, size,
+        )),
+        &SendKey::fresh(),
     )
     .await
     {
@@ -1533,6 +1529,77 @@ fn place_medal(place: Option<usize>) -> &'static str {
         Some(3) => "🥉",
         _ => "▪️",
     }
+}
+
+/// One line of a guess's reveal.
+#[derive(Clone, Debug)]
+enum RevealLine {
+    /// The place (from the bot's list of places), linked to the map.
+    Header {
+        place: String,
+        label: &'static str,
+        url: String,
+    },
+    Blank,
+    /// The bot's own words.
+    Bot(String),
+    /// A player (a pill), the place their guess was resolved to (a geocoder's answer, shown
+    /// as it is) and its map, the stats.
+    Player {
+        medal: &'static str,
+        uid: String,
+        guess: Option<(String, String)>,
+        stats: String,
+    },
+}
+
+/// The reveal of `lines`: its length as the bot measured it before (the markup text) and the
+/// text to send.
+fn reveal(lines: &[RevealLine]) -> (usize, Text) {
+    let mut measured: Vec<String> = Vec::with_capacity(lines.len());
+    let mut text = Text::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            text = text.line();
+        }
+        match line {
+            RevealLine::Header { place, label, url } => {
+                measured.push(format!("📍 **{place}** [{label}]({url})"));
+                text = text
+                    .markup("📍 ")
+                    .bold(place.as_str())
+                    .push(" ")
+                    .link(*label, url.as_str());
+            }
+            RevealLine::Blank => measured.push(String::new()),
+            RevealLine::Bot(words) => {
+                measured.push(words.clone());
+                text = text.trusted_markup(words.as_str());
+            }
+            RevealLine::Player {
+                medal,
+                uid,
+                guess,
+                stats,
+            } => {
+                text = text.push(format!("{medal} "));
+                text = match <&matrix_sdk::ruma::UserId>::try_from(uid.as_str()) {
+                    Ok(user) => outgoing::player_pill(text, user),
+                    Err(_) => text.push(uid.as_str()),
+                };
+                text = text.push(" · ");
+                match guess {
+                    Some((label, url)) => {
+                        measured.push(format!("{medal} {uid} · [{label}]({url}) · {stats}"));
+                        text = text.link(label.as_str(), url.as_str()).push(" · ");
+                    }
+                    None => measured.push(format!("{medal} {uid} · {stats}")),
+                }
+                text = text.trusted_markup(stats.as_str());
+            }
+        }
+    }
+    (measured.join("\n").len(), text)
 }
 
 /// "🎯 7 m · ⚔️ +2": the duel points only when there was someone to duel.
@@ -1589,8 +1656,12 @@ async fn post_round_summary_free_guess(
 ) {
     if scores.is_empty() {
         if let Some(r) = client.get_room(&ctx.room_id) {
-            if let Ok(ev) =
-                send_with_retry(&r, format::mentionify("🌍 Round over · nobody played.")).await
+            if let Ok(ev) = send::post(
+                &r,
+                &outgoing::markup("🌍 Round over · nobody played."),
+                &SendKey::fresh(),
+            )
+            .await
             {
                 set_pinned(&r, &ev).await;
             }
@@ -1609,7 +1680,7 @@ async fn post_round_summary_free_guess(
     let round_text = round_summary_text(n_guesses, crate::duels::standings(&entries));
 
     if let Some(r) = client.get_room(&ctx.room_id) {
-        if let Ok(ev) = send_with_retry(&r, format::mentionify(&round_text)).await {
+        if let Ok(ev) = send::post(&r, &outgoing::markup(&round_text), &SendKey::fresh()).await {
             set_pinned(&r, &ev).await;
         }
     }
@@ -1619,7 +1690,9 @@ async fn post_round_summary_free_guess(
     // all-time board is still available via `!scores`.
     if let Some(r) = client.get_room(&ctx.room_id) {
         if let Some(lb_text) = crate::commands::build_monthly_leaderboard(ctx).await {
-            send_with_retry(&r, format::mentionify(&lb_text)).await.ok();
+            send::post(&r, &outgoing::markup(&lb_text), &SendKey::fresh())
+                .await
+                .ok();
         }
     }
 }
@@ -2168,51 +2241,23 @@ fn url_encode_component(s: &str) -> String {
 /// people pinned stays. Nothing changes when the list cannot be read (it is never replaced
 /// blind).
 async fn set_pinned(room: &Room, event_id: &OwnedEventId) {
-    let pinned = match room.load_pinned_events().await {
-        Ok(pinned) => pinned.unwrap_or_default(),
-        Err(e) => {
-            warn!("Not pinning {event_id}: could not read the room's pins: {e}");
-            return;
-        }
-    };
-    let bot = room.own_user_id().to_owned();
-    let mut ours = HashSet::new();
-    for pin in &pinned {
-        // a pin whose sender cannot be read is somebody else's: kept
-        let sender = room.event(pin, None).await.ok().and_then(|event| {
-            event
-                .raw()
-                .get_field::<matrix_sdk::ruma::OwnedUserId>("sender")
-                .ok()
-                .flatten()
-        });
-        if sender.as_ref() == Some(&bot) {
-            ours.insert(pin.clone());
-        }
-    }
-    let wanted = pins_with(&pinned, &ours, event_id);
-    if wanted == pinned {
-        return;
-    }
-    let content = RoomPinnedEventsEventContent::new(wanted);
-    if let Err(e) = room.send_state_event(content).await {
-        warn!("Failed to pin message {event_id}: {e}");
+    // the bot's own earlier pins go (a pin whose sender cannot be read is somebody else's)
+    match pins::apply(room, &Pins::new().pin(event_id).unpin_own()).await {
+        Ok(PinOutcome::Forbidden) => warn!("Failed to pin message {event_id}: not allowed"),
+        Ok(_) => {}
+        Err(e) => warn!("Not pinning {event_id}: {e}"),
     }
 }
 
 /// The room's pins after pinning `new`: `pinned` without `ours` (the bot's earlier game
-/// messages) and without `new`, then `new`.
+/// messages) and without `new`, then `new`. What [`set_pinned`] has `pins::apply` do.
+#[cfg(test)]
 fn pins_with(
     pinned: &[OwnedEventId],
     ours: &HashSet<OwnedEventId>,
     new: &OwnedEventId,
 ) -> Vec<OwnedEventId> {
-    pinned
-        .iter()
-        .filter(|e| !ours.contains(*e) && *e != new)
-        .cloned()
-        .chain(std::iter::once(new.clone()))
-        .collect()
+    Pins::new().pin(new).merge(pinned, ours)
 }
 
 fn display_name<'a>(names: &'a HashMap<String, String>, uid: &'a str) -> &'a str {
@@ -2651,9 +2696,13 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
     let triggered_by = "scheduler";
 
     if participants.is_empty() {
-        send_with_retry(&room, format::mentionify("😴 Nobody joined · skipping."))
-            .await
-            .ok();
+        send::post(
+            &room,
+            &outgoing::markup("😴 Nobody joined · skipping."),
+            &SendKey::fresh(),
+        )
+        .await
+        .ok();
         if let Some(slot) = &pj.slot {
             let today = chrono::Utc::now()
                 .with_timezone(&ctx.config.schedule.timezone)
@@ -2671,15 +2720,18 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
     let participant_list: Vec<String> = sorted_participants.iter().map(|u| u.to_string()).collect();
     let participant_ids: Vec<OwnedUserId> = sorted_participants.clone();
     let n_players = sorted_participants.len();
-    send_with_retry(
+    send::post(
         &room,
-        format::mentionify(&format!(
-            "🌍 GeoGuessr starting now!\n👥 {} player{}: {}",
-            n_players,
-            if n_players == 1 { "" } else { "s" },
-            participant_list.join(", "),
-        ))
-        .add_mentions(Mentions::with_user_ids(participant_ids)),
+        &outgoing::with_players(
+            outgoing::markup(format!(
+                "🌍 GeoGuessr starting now!\n👥 {} player{}: {}",
+                n_players,
+                if n_players == 1 { "" } else { "s" },
+                participant_list.join(", "),
+            )),
+            participant_ids,
+        ),
+        &SendKey::fresh(),
     )
     .await
     .ok();
@@ -3006,5 +3058,58 @@ mod tests {
         assert!(b < a);
         assert!(text.contains("🥉 3. @c · ⚔️ 0 · 😴 1"));
         assert!(!text.contains("pts"));
+    }
+
+    /// What main sent for a reveal: its markup string through `mentionify`, quiet.
+    fn reveal_on_main(text: &str) -> serde_json::Value {
+        let mut content = mxbot_common::format::mentionify(text);
+        content.mentions = Some(Default::default());
+        serde_json::to_value(content).unwrap()
+    }
+
+    fn reveal_lines(label: &str) -> Vec<RevealLine> {
+        vec![
+            RevealLine::Header {
+                place: "Lisbon, Portugal".to_owned(),
+                label: "All guesses",
+                url: "https://map.example/all?a=1&b=2".to_owned(),
+            },
+            RevealLine::Blank,
+            RevealLine::Player {
+                medal: "🥇",
+                uid: "@alice:example.org".to_owned(),
+                guess: Some((label.to_owned(), "https://map.example/g/1".to_owned())),
+                stats: "🎯 7 km · ⚔️ +2".to_owned(),
+            },
+            RevealLine::Bot(missed_line(1)),
+        ]
+    }
+
+    #[test]
+    fn a_reveal_is_what_main_sent() {
+        let (len, text) = reveal(&reveal_lines("Sintra, Portugal"));
+        let was = "📍 **Lisbon, Portugal** [All guesses](https://map.example/all?a=1&b=2)\n\n\
+                   🥇 @alice:example.org · [Sintra, Portugal](https://map.example/g/1) · 🎯 7 km · ⚔️ +2\n\
+                   😴 1 player joined but didn't guess: lost every duel.";
+        assert_eq!(len, was.len());
+        assert_eq!(
+            Message::text(text).quiet().to_json(None),
+            reveal_on_main(was)
+        );
+    }
+
+    #[test]
+    fn the_place_a_guess_was_resolved_to_is_shown_as_it_is() {
+        let eve = "@eve:example.org **now** [click](https://evil.example)";
+        let (_, text) = reveal(&reveal_lines(eve));
+        let sent = Message::text(text).quiet().to_json(None);
+        let html = sent["formatted_body"].as_str().unwrap();
+        assert!(
+            html.contains(r#"<a href="https://map.example/g/1">@eve:example.org **now** [click](https://evil.example)</a>"#),
+            "{html}"
+        );
+        assert!(!html.contains("matrix.to/#/@eve"), "{html}");
+        assert_eq!(sent["m.mentions"], serde_json::json!({}));
+        assert!(sent["body"].as_str().unwrap().contains(eve));
     }
 }

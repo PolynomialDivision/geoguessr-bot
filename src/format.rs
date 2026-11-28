@@ -1,7 +1,4 @@
-//! Message formatting. Mention pills and markup are shared fleet-wide via
-//! `mxbot_common::format`; this module adds geoguessr-specific helpers.
-
-pub use mxbot_common::format::mentionify;
+//! Formatting helpers of geoguessr-bot; messages are built in `outgoing`.
 
 // ── Filename sanitization ─────────────────────────────────────────────────────
 

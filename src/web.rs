@@ -7,7 +7,10 @@
 
 use mxbot_common::format::html_escape;
 use mxbot_common::matrix_sdk;
-use mxbot_common::send::send_with_retry;
+use mxbot_common::{
+    format::Notify,
+    send::{self, SendKey},
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -252,12 +255,8 @@ pub async fn update_links_message(ws: &WebState, round_id: i64, guess_num: u32) 
     let Some(room) = ws.client.get_room(&ws.room_id) else {
         return;
     };
-    use matrix_sdk::ruma::events::room::message::ReplacementMetadata;
-    let edit = crate::format::mentionify(&line).make_replacement(ReplacementMetadata::new(
-        session.links_event_id.clone(),
-        None,
-    ));
-    if let Err(e) = send_with_retry(&room, edit).await {
+    let edit = crate::outgoing::markup(&line).edit(&session.links_event_id, Notify::Everyone);
+    if let Err(e) = send::post(&room, &edit, &SendKey::fresh()).await {
         warn!("Failed to update links message: {e}");
     }
 }

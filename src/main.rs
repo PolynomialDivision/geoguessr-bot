@@ -11,6 +11,7 @@ use std::{
 use anyhow::Result;
 use mxbot_common::{
     admin::Dispatch,
+    format::Text,
     matrix_sdk::{
         deserialized_responses::EncryptionInfo,
         ruma::{
@@ -22,8 +23,7 @@ use mxbot_common::{
         },
         Client, Room, RoomState,
     },
-    send::send_with_retry,
-    send::{in_thread, thread_root},
+    send::{self, SendKey},
     supervise::{supervise, supervise_ticking},
     Bot,
 };
@@ -40,6 +40,7 @@ mod format;
 mod game;
 mod geocode;
 mod mapimage;
+mod outgoing;
 mod scheduler;
 mod sources;
 mod state;
@@ -138,17 +139,49 @@ impl BotContext {
 }
 
 /// Run one `!command`; `None` when there is nothing to say.
-async fn command_reply(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Option<String> {
+async fn command_reply(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Option<Text> {
     match commands::handle(ctx, sender, body).await {
         Ok(reply) => reply,
-        Err(e) if e.is::<mxbot_common::admin::NotAdmin>() => {
-            Some("❌ This command requires admin privileges.".to_owned())
-        }
+        Err(e) if e.is::<mxbot_common::admin::NotAdmin>() => Some(commands::bot_text(
+            "❌ This command requires admin privileges.".to_owned(),
+        )),
         Err(e) => {
             error!("Command error: {e}");
             None
         }
     }
+}
+
+/// The answer to `!guess <query>`: the player is named (and notified), what they typed is
+/// shown as it is.
+fn guess_answer(
+    sender: &mxbot_common::matrix_sdk::ruma::UserId,
+    query: &str,
+    accepted: Option<bool>,
+) -> mxbot_common::format::Message {
+    let text = match accepted {
+        Some(true) => outgoing::player(Text::new().markup("✅ "), sender)
+            .markup(", your guess \"")
+            .push(query)
+            .markup("\" is in."),
+        Some(false) => outgoing::player(Text::new().markup("☝️ "), sender)
+            .markup(", you already sent a guess."),
+        None => outgoing::player(Text::new().markup("⏳ "), sender)
+            .markup(", no guess is open right now."),
+    };
+    mxbot_common::format::Message::text(text)
+}
+
+/// The answer to a `!guess` nobody could place.
+fn guess_not_found(
+    sender: &mxbot_common::matrix_sdk::ruma::UserId,
+    query: &str,
+) -> mxbot_common::format::Message {
+    let text = outgoing::player(Text::new().markup("❓ "), sender)
+        .markup(", I couldn't find \"")
+        .push(query)
+        .markup("\".\n💡 Try a different name.");
+    mxbot_common::format::Message::text(text)
 }
 
 #[tokio::main]
@@ -245,69 +278,94 @@ async fn main() -> Result<()> {
             let ctx = ctx.clone();
             let bot = bot.clone();
             async move {
-                if ev.sender == bot.user_id          { return; }
-                if room.state() != RoomState::Joined { return; }
+                if ev.sender == bot.user_id {
+                    return;
+                }
+                if room.state() != RoomState::Joined {
+                    return;
+                }
                 match bot.admin.handle(&room, &ev, encryption.as_ref()).await {
                     Dispatch::Handled => return,
                     Dispatch::AdminDm => {
                         // Admin commands sent privately are answered privately.
-                        let MessageType::Text(text) = &ev.content.msgtype else { return; };
-                        if let Some(reply) = command_reply(&ctx, &ev.sender, text.body.trim()).await {
-                            send_with_retry(&room, format::mentionify(&reply)).await.ok();
+                        let MessageType::Text(text) = &ev.content.msgtype else {
+                            return;
+                        };
+                        if let Some(reply) = command_reply(&ctx, &ev.sender, text.body.trim()).await
+                        {
+                            send::post(
+                                &room,
+                                &mxbot_common::format::Message::text(reply),
+                                &SendKey::fresh(),
+                            )
+                            .await
+                            .ok();
                         }
                         return;
                     }
                     Dispatch::Continue => {}
                 }
-                if room.room_id() != ctx.room_id     { return; }
+                if room.room_id() != ctx.room_id {
+                    return;
+                }
 
-                let MessageType::Text(ref text) = ev.content.msgtype else { return; };
+                let MessageType::Text(ref text) = ev.content.msgtype else {
+                    return;
+                };
                 let body = text.body.trim();
-                if !body.starts_with('!') { return; }
-
-                let thread_root = thread_root(&ev);
+                if !body.starts_with('!') {
+                    return;
+                }
 
                 // Free-guess answer: !guess <location>  (fallback for main room)
                 if body.to_lowercase().starts_with("!guess ") {
                     let query = body["!guess ".len()..].trim().to_owned();
                     if !query.is_empty() {
-                        let ctx2   = ctx.clone();
+                        let ctx2 = ctx.clone();
                         let sender = ev.sender.clone();
-                        let room2  = client.get_room(&ctx.room_id).clone();
+                        let room2 = client.get_room(&ctx.room_id).clone();
                         tokio::spawn(async move {
-                            let user      = sender.as_str().to_owned();
-                            let max_g     = ctx2.config.schedule.max_guesses_per_player;
+                            let user = sender.as_str().to_owned();
+                            let max_g = ctx2.config.schedule.max_guesses_per_player;
                             match game::geocode(&query).await {
                                 Some((lat, lon)) => {
                                     // None = no guess open right now.
                                     let accepted = {
                                         let mut ag = ctx2.active_game.lock().await;
                                         ag.as_mut().map(|g| {
-                                            g.record_free_guess(user, game::FreeGuess {
-                                                text:         query.clone(),
-                                                lat,
-                                                lon,
-                                                submitted_at: chrono::Utc::now(),
-                                            }, max_g)
+                                            g.record_free_guess(
+                                                user,
+                                                game::FreeGuess {
+                                                    text: query.clone(),
+                                                    lat,
+                                                    lon,
+                                                    submitted_at: chrono::Utc::now(),
+                                                },
+                                                max_g,
+                                            )
                                         })
                                     };
                                     if accepted == Some(true) {
-                                        game::persist_guesses(&ctx2.state, &ctx2.state_path, &ctx2.active_game).await;
+                                        game::persist_guesses(
+                                            &ctx2.state,
+                                            &ctx2.state_path,
+                                            &ctx2.active_game,
+                                        )
+                                        .await;
                                     }
                                     if let Some(r) = room2 {
-                                        let msg = match accepted {
-                                            Some(true) => format!("✅ {sender}, your guess \"{query}\" is in."),
-                                            Some(false) => format!("☝️ {sender}, you already sent a guess."),
-                                            None => format!("⏳ {sender}, no guess is open right now."),
-                                        };
-                                        send_with_retry(&r, format::mentionify(&msg)).await.ok();
+                                        let msg = guess_answer(&sender, &query, accepted);
+                                        send::post(&r, &msg, &SendKey::fresh()).await.ok();
                                     }
                                 }
                                 None => {
                                     if let Some(r) = room2 {
-                                        send_with_retry(&r, format::mentionify(&format!(
-                                            "❓ {sender}, I couldn't find \"{query}\".\n💡 Try a different name."
-                                        ))).await
+                                        send::post(
+                                            &r,
+                                            &guess_not_found(&sender, &query),
+                                            &SendKey::fresh(),
+                                        )
+                                        .await
                                         .ok();
                                     }
                                 }
@@ -319,8 +377,9 @@ async fn main() -> Result<()> {
 
                 if let Some(reply) = command_reply(&ctx, &ev.sender, body).await {
                     if let Some(r) = client.get_room(&ctx.room_id) {
-                        let content = in_thread(format::mentionify(&reply), thread_root, ev.event_id.clone());
-                        send_with_retry(&r, content).await.ok();
+                        let content =
+                            mxbot_common::format::Message::text(reply).answer_in_thread(&ev);
+                        send::post(&r, &content, &SendKey::fresh()).await.ok();
                     }
                 }
             }
