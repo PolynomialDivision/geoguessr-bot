@@ -17,8 +17,12 @@ use crate::{
 /// player typed shown as text.
 pub async fn handle(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<Text>> {
     let cmd = body.split_whitespace().next().unwrap_or("").to_lowercase();
-    if cmd == "!lang" {
-        return cmd_lang(ctx, sender, body).await;
+    match cmd.as_str() {
+        "!lang" => return cmd_lang(ctx, sender, body).await,
+        "!cancelgeo" => return cmd_cancelgeo(ctx, sender, body).await,
+        "!schedulegeo" => return cmd_schedulegeo(ctx, sender, body).await,
+        "!setschedule" => return cmd_setschedule(ctx, sender, body).await,
+        _ => {}
     }
     Ok(bot_reply(ctx, sender, body, &cmd).await?.map(bot_text))
 }
@@ -29,6 +33,12 @@ pub fn bot_text(reply: String) -> Text {
     Text::new().trusted_markup(reply)
 }
 
+/// An argument an admin command could not read, shown as it was typed between the bot's
+/// words.
+fn echoed(before: &'static str, typed: &str, after: &'static str) -> Text {
+    Text::new().markup(before).push(typed).markup(after)
+}
+
 async fn bot_reply(
     ctx: &BotContext,
     sender: &OwnedUserId,
@@ -37,9 +47,6 @@ async fn bot_reply(
 ) -> Result<Option<String>> {
     match cmd {
         "!startgeo" | "!geoguessr" => cmd_startgeo(ctx, sender).await,
-        "!cancelgeo" => cmd_cancelgeo(ctx, sender, body).await,
-        "!schedulegeo" => cmd_schedulegeo(ctx, sender, body).await,
-        "!setschedule" => cmd_setschedule(ctx, sender, body).await,
         "!prefetch" => cmd_prefetch(ctx, sender).await,
         "!resetstats" => cmd_resetstats(ctx, sender, body).await,
         "!scores" | "!leaderboard" => cmd_scores(ctx).await,
@@ -91,11 +98,7 @@ async fn cmd_startgeo(ctx: &BotContext, sender: &OwnedUserId) -> Result<Option<S
 
 // ── !cancelgeo ────────────────────────────────────────────────────────────────
 
-async fn cmd_cancelgeo(
-    ctx: &BotContext,
-    sender: &OwnedUserId,
-    body: &str,
-) -> Result<Option<String>> {
+async fn cmd_cancelgeo(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<Text>> {
     require_admin(ctx, sender)?;
 
     let time_arg = body
@@ -110,8 +113,10 @@ async fn cmd_cancelgeo(
         let (qh, qm) = match ScheduleConfig::parse_game_time(time_arg) {
             Some(t) => t,
             None => {
-                return Ok(Some(format!(
-                    "❌ Invalid time \"{time_arg}\" · use HH:MM (e.g. 15:00)"
+                return Ok(Some(echoed(
+                    "❌ Invalid time \"",
+                    time_arg,
+                    "\" · use HH:MM (e.g. 15:00)",
                 )))
             }
         };
@@ -122,11 +127,13 @@ async fn cmd_cancelgeo(
         let removed = before - state.scheduled_once.len();
         state.save(&ctx.state_path).await?;
         return if removed == 0 {
-            Ok(Some(format!("⚠️ No scheduled game found for {game_time}.")))
+            Ok(Some(bot_text(format!(
+                "⚠️ No scheduled game found for {game_time}."
+            ))))
         } else {
-            Ok(Some(format!(
+            Ok(Some(bot_text(format!(
                 "✅ Cancelled {removed} scheduled game(s) at {game_time}."
-            )))
+            ))))
         };
     }
 
@@ -166,9 +173,9 @@ async fn cmd_cancelgeo(
     }
 
     if had_game || had_join {
-        Ok(Some("🛑 Round cancelled.".to_owned()))
+        Ok(Some(bot_text("🛑 Round cancelled.".to_owned())))
     } else {
-        Ok(Some("⚠️ No active round to cancel.".to_owned()))
+        Ok(Some(bot_text("⚠️ No active round to cancel.".to_owned())))
     }
 }
 
@@ -189,7 +196,7 @@ async fn cmd_schedulegeo(
     ctx: &BotContext,
     sender: &OwnedUserId,
     body: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<Text>> {
     require_admin(ctx, sender)?;
 
     let args: Vec<&str> = body.split_whitespace().skip(1).collect();
@@ -198,11 +205,11 @@ async fn cmd_schedulegeo(
     if args.is_empty() {
         let entries = ctx.state.lock().await.scheduled_once.clone();
         if entries.is_empty() {
-            return Ok(Some(
+            return Ok(Some(bot_text(
                 "No one-time games scheduled.\n\
                  Usage: !schedulegeo HH:MM [reminder=<secs>] [timeout=<secs>]"
                     .to_owned(),
-            ));
+            )));
         }
         let mut lines = vec!["📅 Pending one-time games:".to_owned()];
         for e in &entries {
@@ -223,7 +230,7 @@ async fn cmd_schedulegeo(
                 e.game_time, e.date
             ));
         }
-        return Ok(Some(lines.join("\n")));
+        return Ok(Some(bot_text(lines.join("\n"))));
     }
 
     // First token is the time.
@@ -231,8 +238,10 @@ async fn cmd_schedulegeo(
     let (qh, qm) = match ScheduleConfig::parse_game_time(time_arg) {
         Some(t) => t,
         None => {
-            return Ok(Some(format!(
-                "❌ Invalid time \"{time_arg}\" · use HH:MM (e.g. 15:00)"
+            return Ok(Some(echoed(
+                "❌ Invalid time \"",
+                time_arg,
+                "\" · use HH:MM (e.g. 15:00)",
             )))
         }
     };
@@ -246,8 +255,10 @@ async fn cmd_schedulegeo(
             match v.parse::<u64>() {
                 Ok(n) => reminder_override = Some(n),
                 Err(_) => {
-                    return Ok(Some(format!(
-                        "❌ Invalid reminder \"{v}\" · must be seconds."
+                    return Ok(Some(echoed(
+                        "❌ Invalid reminder \"",
+                        v,
+                        "\" · must be seconds.",
                     )))
                 }
             }
@@ -255,24 +266,30 @@ async fn cmd_schedulegeo(
             match v.parse::<u64>() {
                 Ok(n) => timeout_override = Some(n),
                 Err(_) => {
-                    return Ok(Some(format!(
-                        "❌ Invalid timeout \"{v}\" · must be seconds."
+                    return Ok(Some(echoed(
+                        "❌ Invalid timeout \"",
+                        v,
+                        "\" · must be seconds.",
                     )))
                 }
             }
         } else if let Some(v) = arg.strip_prefix("guesses=") {
             match v.parse::<u32>() {
                 Ok(n) if n >= 1 => guesses_override = Some(n),
-                Ok(_) => return Ok(Some("❌ guesses must be at least 1.".to_owned())),
+                Ok(_) => return Ok(Some(bot_text("❌ guesses must be at least 1.".to_owned()))),
                 Err(_) => {
-                    return Ok(Some(format!(
-                        "❌ Invalid guesses \"{v}\" · must be a number."
+                    return Ok(Some(echoed(
+                        "❌ Invalid guesses \"",
+                        v,
+                        "\" · must be a number.",
                     )))
                 }
             }
         } else {
-            return Ok(Some(format!(
-                "❌ Unknown argument \"{arg}\"\n💡 Usage: !schedulegeo HH:MM [reminder=N] [timeout=N] [guesses=N]"
+            return Ok(Some(echoed(
+                "❌ Unknown argument \"",
+                arg,
+                "\"\n💡 Usage: !schedulegeo HH:MM [reminder=N] [timeout=N] [guesses=N]",
             )));
         }
     }
@@ -301,7 +318,7 @@ async fn cmd_schedulegeo(
         if as_secs >= 1 && as_secs as i64 <= game_secs {
             msg.push_str(&format!(" (Did you mean reminder={as_secs}?)"));
         }
-        return Ok(Some(msg));
+        return Ok(Some(bot_text(msg)));
     }
 
     // If the game itself has already passed today → schedule for tomorrow.
@@ -344,9 +361,9 @@ async fn cmd_schedulegeo(
             .iter()
             .any(|e| e.game_time == game_time && e.date == date)
         {
-            return Ok(Some(format!(
+            return Ok(Some(bot_text(format!(
                 "⚠️ A game at {game_time} on {date} is already scheduled."
-            )));
+            ))));
         }
         state.scheduled_once.push(entry);
         state.save(&ctx.state_path).await?;
@@ -376,7 +393,7 @@ async fn cmd_schedulegeo(
         detail.push_str(&format!(", {g} guess{}", if g == 1 { "" } else { "es" }));
     }
     detail.push_str(&format!("\n🚫 Cancel: !cancelgeo {game_time}"));
-    Ok(Some(detail))
+    Ok(Some(bot_text(detail)))
 }
 
 // ── !prefetch ─────────────────────────────────────────────────────────────────
@@ -403,7 +420,7 @@ async fn cmd_setschedule(
     ctx: &BotContext,
     sender: &OwnedUserId,
     body: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<Text>> {
     require_admin(ctx, sender)?;
 
     let args: Vec<&str> = body.split_whitespace().skip(1).collect();
@@ -427,9 +444,9 @@ async fn cmd_setschedule(
                     crate::game::format_duration(ctx.config.schedule.answer_timeout_secs)
                 )
             });
-        return Ok(Some(format!(
+        return Ok(Some(bot_text(format!(
             "📅 Schedule overrides\n🎯 Guesses: {guesses}\n📸 Photos per guess: {photos}\n⏳ Timeout: {timeout}\n\n✏️ !setschedule [guesses=N] [photos=N] [timeout=N]\n↩️ !setschedule reset"
-        )));
+        ))));
     }
 
     if args == ["reset"] {
@@ -438,9 +455,9 @@ async fn cmd_setschedule(
             st.schedule_overrides = Default::default();
             st.save(&ctx.state_path).await?;
         }
-        return Ok(Some(
+        return Ok(Some(bot_text(
             "✅ Schedule overrides cleared. Using the config defaults.".to_owned(),
-        ));
+        )));
     }
 
     let mut guesses_override: Option<u32> = None;
@@ -450,20 +467,24 @@ async fn cmd_setschedule(
         if let Some(v) = arg.strip_prefix("guesses=") {
             match v.parse::<u32>() {
                 Ok(n) if n >= 1 => guesses_override = Some(n),
-                Ok(_) => return Ok(Some("❌ guesses must be at least 1.".to_owned())),
+                Ok(_) => return Ok(Some(bot_text("❌ guesses must be at least 1.".to_owned()))),
                 Err(_) => {
-                    return Ok(Some(format!(
-                        "❌ Invalid guesses \"{v}\" · must be a number."
+                    return Ok(Some(echoed(
+                        "❌ Invalid guesses \"",
+                        v,
+                        "\" · must be a number.",
                     )))
                 }
             }
         } else if let Some(v) = arg.strip_prefix("photos=") {
             match v.parse::<usize>() {
                 Ok(n) if n >= 1 => photos_override = Some(n),
-                Ok(_) => return Ok(Some("❌ photos must be at least 1.".to_owned())),
+                Ok(_) => return Ok(Some(bot_text("❌ photos must be at least 1.".to_owned()))),
                 Err(_) => {
-                    return Ok(Some(format!(
-                        "❌ Invalid photos \"{v}\" · must be a number."
+                    return Ok(Some(echoed(
+                        "❌ Invalid photos \"",
+                        v,
+                        "\" · must be a number.",
                     )))
                 }
             }
@@ -471,14 +492,18 @@ async fn cmd_setschedule(
             match v.parse::<u64>() {
                 Ok(n) => timeout_override = Some(n),
                 Err(_) => {
-                    return Ok(Some(format!(
-                        "❌ Invalid timeout \"{v}\" · must be seconds."
+                    return Ok(Some(echoed(
+                        "❌ Invalid timeout \"",
+                        v,
+                        "\" · must be seconds.",
                     )))
                 }
             }
         } else {
-            return Ok(Some(format!(
-                "❌ Unknown argument \"{arg}\"\n💡 Usage: !setschedule [guesses=N] [photos=N] [timeout=N] or reset"
+            return Ok(Some(echoed(
+                "❌ Unknown argument \"",
+                arg,
+                "\"\n💡 Usage: !setschedule [guesses=N] [photos=N] [timeout=N] or reset",
             )));
         }
     }
@@ -507,7 +532,10 @@ async fn cmd_setschedule(
     if let Some(n) = timeout_override {
         parts.push(format!("timeout {}", crate::game::format_duration(n)));
     }
-    Ok(Some(format!("✅ Schedule updated: {}", parts.join(", "))))
+    Ok(Some(bot_text(format!(
+        "✅ Schedule updated: {}",
+        parts.join(", ")
+    ))))
 }
 
 // ── !resetstats ───────────────────────────────────────────────────────────────
@@ -1148,6 +1176,28 @@ mod tests {
             .contains("matrix.to"));
         // main made the typed language a pill and notified eve
         let was = mxbot_common::format::mentionify(&format!("🤔 Unknown language «{eve}»"));
+        assert!(was.mentions.is_some_and(|m| !m.user_ids.is_empty()));
+    }
+
+    #[test]
+    fn an_argument_an_admin_command_could_not_read_is_echoed_as_text() {
+        let typed = "@eve:example.org,**now**";
+        let text = echoed("❌ Invalid time \"", typed, "\" · use HH:MM (e.g. 15:00)");
+        let sent = mxbot_common::format::Message::text(text).to_json(None);
+        assert_eq!(
+            sent["body"],
+            format!("❌ Invalid time \"{typed}\" · use HH:MM (e.g. 15:00)")
+        );
+        assert_eq!(sent["m.mentions"], serde_json::json!({}));
+        let html = sent["formatted_body"].as_str().unwrap_or_default();
+        assert!(
+            !html.contains("matrix.to") && !html.contains("<strong>"),
+            "{sent}"
+        );
+        // main read it as markup: eve was a pill and notified, `**` made bold
+        let was = mxbot_common::format::mentionify(&format!(
+            "❌ Invalid time \"{typed}\" · use HH:MM (e.g. 15:00)"
+        ));
         assert!(was.mentions.is_some_and(|m| !m.user_ids.is_empty()));
     }
 }
