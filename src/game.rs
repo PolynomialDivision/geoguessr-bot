@@ -87,6 +87,23 @@ pub enum ActiveGameMode {
 }
 
 impl ActiveGame {
+    /// The guess open on `event_id`, with the guesses it has so far.
+    pub fn free_guess(
+        event_id: OwnedEventId,
+        guesses: HashMap<String, FreeGuess>,
+        actual_lat: f64,
+        actual_lon: f64,
+    ) -> Self {
+        Self {
+            event_id,
+            mode: ActiveGameMode::FreeGuess {
+                guesses,
+                actual_lat,
+                actual_lon,
+            },
+        }
+    }
+
     /// Record a guess for `user_id`.  Returns `true` if accepted, `false` if
     /// the player has already guessed and `max_guesses` > 0.
     pub fn record_free_guess(
@@ -883,14 +900,12 @@ async fn open_free_guess(
     // Register active game.
     {
         let mut ag = ctx.active_game.lock().await;
-        *ag = Some(ActiveGame {
-            event_id: q_event_id.clone(),
-            mode: ActiveGameMode::FreeGuess {
-                guesses: HashMap::new(),
-                actual_lat,
-                actual_lon,
-            },
-        });
+        *ag = Some(ActiveGame::free_guess(
+            q_event_id.clone(),
+            HashMap::new(),
+            actual_lat,
+            actual_lon,
+        ));
     }
 
     Ok(Some(OpenedGuess {
@@ -971,14 +986,12 @@ async fn resume_free_guess(
     // The guesses received before the restart.
     {
         let mut ag = ctx.active_game.lock().await;
-        *ag = Some(ActiveGame {
-            event_id: prompt_event_id.clone(),
-            mode: ActiveGameMode::FreeGuess {
-                guesses: open.guesses.clone(),
-                actual_lat,
-                actual_lon,
-            },
-        });
+        *ag = Some(ActiveGame::free_guess(
+            prompt_event_id.clone(),
+            open.guesses.clone(),
+            actual_lat,
+            actual_lon,
+        ));
     }
     let web_links = restore_web_links(ctx, ar.round_id, ar.guess_num, open, participants).await;
 
@@ -1069,6 +1082,15 @@ async fn restore_web_links(
     true
 }
 
+/// The time of the open guess is up: its guesses, and no guess open any more.
+pub async fn close_guesses(ctx: &BotContext) -> HashMap<String, FreeGuess> {
+    let mut ag = ctx.active_game.lock().await;
+    match ag.take().map(|g| g.mode) {
+        Some(ActiveGameMode::FreeGuess { guesses, .. }) => guesses,
+        _ => HashMap::new(),
+    }
+}
+
 /// Runs the countdown of an open guess, then closes, scores and reveals it.
 #[allow(clippy::too_many_arguments)]
 async fn run_free_guess(
@@ -1137,14 +1159,7 @@ async fn run_free_guess(
         }
     }
 
-    // Collect guesses.
-    let guesses = {
-        let mut ag = ctx.active_game.lock().await;
-        match ag.take().map(|g| g.mode) {
-            Some(ActiveGameMode::FreeGuess { guesses, .. }) => guesses,
-            _ => HashMap::new(),
-        }
-    };
+    let guesses = close_guesses(ctx).await;
 
     // Clear web tokens for this guess so the links expire immediately.
     if web_links {
@@ -1699,6 +1714,9 @@ async fn post_round_summary_free_guess(
 
 // ── Geocoding + scoring ───────────────────────────────────────────────────────
 
+/// Nominatim's public instance, where `!guess` looks places up.
+pub const NOMINATIM: &str = "https://nominatim.openstreetmap.org";
+
 /// Nominatim (OpenStreetMap) geocoding.
 ///
 /// Accepts:
@@ -1706,7 +1724,7 @@ async fn post_round_summary_free_guess(
 /// - Any free-form query: city, country, or full postal address such as
 ///   "Unter den Linden 1, 10117 Berlin, Germany".
 ///   Nominatim handles structured addresses via its free-form search endpoint.
-pub async fn geocode(query: &str) -> Option<(f64, f64)> {
+pub async fn geocode(nominatim: &str, query: &str) -> Option<(f64, f64)> {
     // Fast path: raw lat,lon.
     if let Some((a, b)) = query.split_once(',') {
         let a2 = a.trim();
@@ -1747,9 +1765,7 @@ pub async fn geocode(query: &str) -> Option<(f64, f64)> {
         })
         .collect();
 
-    let url = format!(
-        "https://nominatim.openstreetmap.org/search?q={encoded}&format=json&limit=1&addressdetails=1"
-    );
+    let url = format!("{nominatim}/search?q={encoded}&format=json&limit=1&addressdetails=1");
 
     let results: Vec<NominatimResult> = http
         .get(&url)

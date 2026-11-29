@@ -101,6 +101,8 @@ pub struct BotContext {
     /// Public base URL of the web server (e.g. "https://geo.example.com").
     /// None when [web] is absent from config.
     pub web_public_url: Option<Arc<String>>,
+    /// Where `!guess` places are looked up (Nominatim's base URL).
+    pub nominatim: Arc<str>,
 }
 
 impl BotContext {
@@ -246,6 +248,7 @@ async fn main() -> Result<()> {
         )),
         web_tokens: Arc::clone(&web_tokens),
         web_public_url: web_public_url.clone(),
+        nominatim: Arc::from(game::NOMINATIM),
     };
 
     // Spawn the web server if [web] is configured.
@@ -408,7 +411,7 @@ async fn free_guess(ctx: &BotContext, event: &Event, query: String) {
     let sender = &event.sender;
     let user = sender.as_str().to_owned();
     let max_g = ctx.config.schedule.max_guesses_per_player;
-    let msg = match game::geocode(&query).await {
+    let msg = match game::geocode(&ctx.nominatim, &query).await {
         Some((lat, lon)) => {
             // None = no guess open right now.
             let accepted = {

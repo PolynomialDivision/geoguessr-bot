@@ -39,6 +39,11 @@ fn room(id: &str) -> &RoomId {
 /// The bot in the game room, another room and an admin's direct chat, a join phase open on
 /// `$join`, no round running, receiving as `main` does.
 async fn geo_bot() -> Geo {
+    geo_bot_looking_up_at(game::NOMINATIM).await
+}
+
+/// [`geo_bot`] with `!guess` places looked up at `nominatim`.
+async fn geo_bot_looking_up_at(nominatim: &str) -> Geo {
     let server = Homeserver::new().await;
     let store = std::env::temp_dir().join(format!("geo-inbound-{}", TransactionId::new()));
     let bot = server
@@ -81,6 +86,7 @@ async fn geo_bot() -> Geo {
         )),
         web_tokens: web::new_token_store(),
         web_public_url: None,
+        nominatim: Arc::from(nominatim),
     };
     let inbound = inbound(&bot, &ctx).start().await.unwrap();
     Geo {

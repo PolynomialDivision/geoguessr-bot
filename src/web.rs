@@ -774,14 +774,12 @@ mod tests {
     // ── Guess recording ───────────────────────────────────────────────────────
 
     fn make_game() -> ActiveGame {
-        ActiveGame {
-            event_id: "$test:example.com".try_into().unwrap(),
-            mode: ActiveGameMode::FreeGuess {
-                guesses: HashMap::new(),
-                actual_lat: 48.13,
-                actual_lon: 11.58,
-            },
-        }
+        ActiveGame::free_guess(
+            "$test:example.com".try_into().unwrap(),
+            HashMap::new(),
+            48.13,
+            11.58,
+        )
     }
 
     fn make_guess(lat: f64, lon: f64) -> FreeGuess {
