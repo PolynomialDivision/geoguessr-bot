@@ -46,6 +46,9 @@ mod sources;
 mod state;
 mod web;
 
+#[cfg(test)]
+mod inbound_tests;
+
 use config::Config;
 use game::ActiveGame;
 use state::State;
@@ -267,6 +270,90 @@ async fn main() -> Result<()> {
         supervise("web server", web::run(bind_addr, web_state));
     }
 
+    install_handlers(&bot, &ctx);
+
+    // ── Initial sync ──────────────────────────────────────────────────────────
+    bot.initial_sync().await;
+    info!("Initial sync complete");
+
+    // Fill the image cache now and keep it topped up: a restart or a failed
+    // fetch is retried within the hour, not at the next round's start.
+    {
+        let ctx2 = ctx.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(game::REFILL_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await; // the first tick is immediate
+                game::refill_cache(&ctx2).await;
+            }
+        });
+    }
+
+    // Resume a pending join phase that was interrupted by a restart.
+    {
+        let pending = ctx.state.lock().await.pending_join.clone();
+        if let Some(pj) = pending {
+            let now_utc = chrono::Utc::now();
+            if pj.game_at_utc > now_utc {
+                info!(
+                    "Resuming pending join phase: game starts at {} UTC",
+                    pj.game_at_utc.format("%H:%M")
+                );
+                // Restore in-memory JoinState so new reactions are still tracked.
+                {
+                    let mut js = ctx.join_state.lock().await;
+                    if let Ok(eid) = pj.event_id.parse() {
+                        js.message_event_id = Some(eid);
+                    }
+                    js.join_emoji = pj.join_emoji.clone();
+                    js.participants.clear();
+                }
+                let ctx2 = ctx.clone();
+                let client2 = client.clone();
+                let handle = tokio::spawn(async move {
+                    game::resume_pending_join(ctx2, client2, pj).await;
+                });
+                *ctx.round_abort.lock().await = Some(handle.abort_handle());
+            } else {
+                // Game time already passed: discard the stale pending join.
+                info!("Discarding stale pending_join (game_at was in the past)");
+                let mut st = ctx.state.lock().await;
+                st.pending_join = None;
+                st.save(&ctx.state_path).await.ok();
+            }
+        }
+    }
+
+    // Resume an active round interrupted by a restart.
+    {
+        let active = ctx.state.lock().await.active_round.clone();
+        if let Some(ar) = active {
+            info!(
+                "Resuming active round {} (guess {}/{})",
+                ar.round_id, ar.guess_num, ar.total_guesses
+            );
+            let ctx2 = ctx.clone();
+            let client2 = client.clone();
+            let handle = tokio::spawn(async move {
+                game::resume_active_round(ctx2, client2, ar).await;
+            });
+            *ctx.round_abort.lock().await = Some(handle.abort_handle());
+        }
+    }
+
+    // A round a minute, each a few lock and state-file operations.
+    supervise_ticking("game scheduler", Duration::from_secs(5 * 60), |alive| {
+        scheduler::run(ctx, client.clone(), alive)
+    });
+
+    bot.run().await
+}
+
+/// The handlers: commands and `!guess` in the game room (admin commands in an admin's
+/// direct chat), and flags on the join message.
+fn install_handlers(bot: &Bot, ctx: &BotContext) {
+    let client = bot.client.clone();
     // ── Message / command handler (main game room) ────────────────────────────
     client.add_event_handler({
         let ctx = ctx.clone();
@@ -434,81 +521,4 @@ async fn main() -> Result<()> {
             }
         }
     });
-
-    // ── Initial sync ──────────────────────────────────────────────────────────
-    bot.initial_sync().await;
-    info!("Initial sync complete");
-
-    // Fill the image cache now and keep it topped up: a restart or a failed
-    // fetch is retried within the hour, not at the next round's start.
-    {
-        let ctx2 = ctx.clone();
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(game::REFILL_EVERY);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                every.tick().await; // the first tick is immediate
-                game::refill_cache(&ctx2).await;
-            }
-        });
-    }
-
-    // Resume a pending join phase that was interrupted by a restart.
-    {
-        let pending = ctx.state.lock().await.pending_join.clone();
-        if let Some(pj) = pending {
-            let now_utc = chrono::Utc::now();
-            if pj.game_at_utc > now_utc {
-                info!(
-                    "Resuming pending join phase: game starts at {} UTC",
-                    pj.game_at_utc.format("%H:%M")
-                );
-                // Restore in-memory JoinState so new reactions are still tracked.
-                {
-                    let mut js = ctx.join_state.lock().await;
-                    if let Ok(eid) = pj.event_id.parse() {
-                        js.message_event_id = Some(eid);
-                    }
-                    js.join_emoji = pj.join_emoji.clone();
-                    js.participants.clear();
-                }
-                let ctx2 = ctx.clone();
-                let client2 = client.clone();
-                let handle = tokio::spawn(async move {
-                    game::resume_pending_join(ctx2, client2, pj).await;
-                });
-                *ctx.round_abort.lock().await = Some(handle.abort_handle());
-            } else {
-                // Game time already passed: discard the stale pending join.
-                info!("Discarding stale pending_join (game_at was in the past)");
-                let mut st = ctx.state.lock().await;
-                st.pending_join = None;
-                st.save(&ctx.state_path).await.ok();
-            }
-        }
-    }
-
-    // Resume an active round interrupted by a restart.
-    {
-        let active = ctx.state.lock().await.active_round.clone();
-        if let Some(ar) = active {
-            info!(
-                "Resuming active round {} (guess {}/{})",
-                ar.round_id, ar.guess_num, ar.total_guesses
-            );
-            let ctx2 = ctx.clone();
-            let client2 = client.clone();
-            let handle = tokio::spawn(async move {
-                game::resume_active_round(ctx2, client2, ar).await;
-            });
-            *ctx.round_abort.lock().await = Some(handle.abort_handle());
-        }
-    }
-
-    // A round a minute, each a few lock and state-file operations.
-    supervise_ticking("game scheduler", Duration::from_secs(5 * 60), |alive| {
-        scheduler::run(ctx, client.clone(), alive)
-    });
-
-    bot.run().await
 }

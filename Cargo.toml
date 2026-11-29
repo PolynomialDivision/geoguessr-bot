@@ -28,6 +28,8 @@ image      = { version = "0.25", default-features = false, features = ["jpeg", "
 ab_glyph = "0.2.32"
 
 [dev-dependencies]
+# The mock homeserver (mxbot_common::testing) for what the bot receives.
+mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["testing"] }
 tempfile = "3"
 # Config tests (src/config.rs); the version mxbot-common reads configs with.
 toml     = "1"
