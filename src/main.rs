@@ -10,18 +10,11 @@ use std::{
 
 use anyhow::Result;
 use mxbot_common::{
-    admin::Dispatch,
+    dispatch::{Event, InboundBuilder, Reaction, Rooms, Said},
     format::Text,
     matrix_sdk::{
-        deserialized_responses::EncryptionInfo,
-        ruma::{
-            events::{
-                reaction::OriginalSyncReactionEvent,
-                room::message::{MessageType, OriginalSyncRoomMessageEvent},
-            },
-            OwnedEventId, OwnedRoomId, OwnedUserId,
-        },
-        Client, Room, RoomState,
+        ruma::{OwnedEventId, OwnedRoomId, OwnedUserId},
+        Client,
     },
     send::{self, SendKey},
     supervise::{supervise, supervise_ticking},
@@ -189,6 +182,7 @@ fn guess_not_found(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     mxbot_common::logging::init("geoguessr_bot");
 
     let mut config: Config =
@@ -270,7 +264,7 @@ async fn main() -> Result<()> {
         supervise("web server", web::run(bind_addr, web_state));
     }
 
-    install_handlers(&bot, &ctx);
+    inbound(&bot, &ctx).start().await?;
 
     // ── Initial sync ──────────────────────────────────────────────────────────
     bot.initial_sync().await;
@@ -350,175 +344,123 @@ async fn main() -> Result<()> {
     bot.run().await
 }
 
-/// The handlers: commands and `!guess` in the game room (admin commands in an admin's
-/// direct chat), and flags on the join message.
-fn install_handlers(bot: &Bot, ctx: &BotContext) {
-    let client = bot.client.clone();
-    // ── Message / command handler (main game room) ────────────────────────────
-    client.add_event_handler({
-        let ctx = ctx.clone();
-        let bot = bot.clone();
-        move |ev: OriginalSyncRoomMessageEvent,
-              room: Room,
-              client: Client,
-              encryption: Option<EncryptionInfo>| {
-            let ctx = ctx.clone();
-            let bot = bot.clone();
-            async move {
-                if ev.sender == bot.user_id {
-                    return;
-                }
-                if room.state() != RoomState::Joined {
-                    return;
-                }
-                match bot.admin.handle(&room, &ev, encryption.as_ref()).await {
-                    Dispatch::Handled => return,
-                    Dispatch::AdminDm => {
-                        // Admin commands sent privately are answered privately.
-                        let MessageType::Text(text) = &ev.content.msgtype else {
-                            return;
-                        };
-                        if let Some(reply) = command_reply(&ctx, &ev.sender, text.body.trim()).await
-                        {
-                            send::post(
-                                &room,
-                                &mxbot_common::format::Message::text(reply),
-                                &SendKey::fresh(),
-                            )
-                            .await
-                            .ok();
-                        }
-                        return;
-                    }
-                    Dispatch::Continue => {}
-                }
-                if room.room_id() != ctx.room_id {
-                    return;
-                }
+/// What the bot receives (the admin console runs in the pipeline): commands and `!guess` in
+/// the game room, an admin's commands in their direct chat, and flags on the join message.
+fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
+    let (messages, reactions) = (ctx.clone(), ctx.clone());
+    bot.inbound()
+        .rooms(Rooms::only([ctx.room_id.clone()]))
+        .on_message(move |event: Event, said: Said| {
+            let ctx = messages.clone();
+            async move { on_message(&ctx, &event, &said).await }
+        })
+        .on_reaction(move |event: Event, reaction: Reaction| {
+            let ctx = reactions.clone();
+            async move { on_reaction(&ctx, &event, &reaction).await }
+        })
+}
 
-                let MessageType::Text(ref text) = ev.content.msgtype else {
-                    return;
-                };
-                let body = text.body.trim();
-                if !body.starts_with('!') {
-                    return;
-                }
-
-                // Free-guess answer: !guess <location>  (fallback for main room)
-                if body.to_lowercase().starts_with("!guess ") {
-                    let query = body["!guess ".len()..].trim().to_owned();
-                    if !query.is_empty() {
-                        let ctx2 = ctx.clone();
-                        let sender = ev.sender.clone();
-                        let room2 = client.get_room(&ctx.room_id).clone();
-                        tokio::spawn(async move {
-                            let user = sender.as_str().to_owned();
-                            let max_g = ctx2.config.schedule.max_guesses_per_player;
-                            match game::geocode(&query).await {
-                                Some((lat, lon)) => {
-                                    // None = no guess open right now.
-                                    let accepted = {
-                                        let mut ag = ctx2.active_game.lock().await;
-                                        ag.as_mut().map(|g| {
-                                            g.record_free_guess(
-                                                user,
-                                                game::FreeGuess {
-                                                    text: query.clone(),
-                                                    lat,
-                                                    lon,
-                                                    submitted_at: chrono::Utc::now(),
-                                                },
-                                                max_g,
-                                            )
-                                        })
-                                    };
-                                    if accepted == Some(true) {
-                                        game::persist_guesses(
-                                            &ctx2.state,
-                                            &ctx2.state_path,
-                                            &ctx2.active_game,
-                                        )
-                                        .await;
-                                    }
-                                    if let Some(r) = room2 {
-                                        let msg = guess_answer(&sender, &query, accepted);
-                                        send::post(&r, &msg, &SendKey::fresh()).await.ok();
-                                    }
-                                }
-                                None => {
-                                    if let Some(r) = room2 {
-                                        send::post(
-                                            &r,
-                                            &guess_not_found(&sender, &query),
-                                            &SendKey::fresh(),
-                                        )
-                                        .await
-                                        .ok();
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    return;
-                }
-
-                if let Some(reply) = command_reply(&ctx, &ev.sender, body).await {
-                    if let Some(r) = client.get_room(&ctx.room_id) {
-                        let content =
-                            mxbot_common::format::Message::text(reply).answer_in_thread(&ev);
-                        send::post(&r, &content, &SendKey::fresh()).await.ok();
-                    }
-                }
-            }
+async fn on_message(ctx: &BotContext, event: &Event, said: &Said) {
+    if !said.is_text() {
+        return;
+    }
+    let body = said.raw_body().trim();
+    if !body.starts_with('!') {
+        return;
+    }
+    if event.console {
+        // Admin commands sent privately are answered privately.
+        if let Some(reply) = command_reply(ctx, &event.sender, body).await {
+            send::post(
+                &event.room,
+                &mxbot_common::format::Message::text(reply),
+                &SendKey::fresh(),
+            )
+            .await
+            .ok();
         }
-    });
+        return;
+    }
 
-    // ── Reaction handler: game answers + join opt-in ─────────────────────────
-    client.add_event_handler({
-        let ctx = ctx.clone();
-        let bot_user_id = bot.user_id.clone();
-        move |ev: OriginalSyncReactionEvent, room: Room, _client: Client| {
-            let ctx = ctx.clone();
-            let bot_user_id = bot_user_id.clone();
-            async move {
-                if ev.sender == bot_user_id {
-                    return;
-                }
-                if room.state() != RoomState::Joined {
-                    return;
-                }
-                if room.room_id() != ctx.room_id {
-                    return;
-                }
-
-                let reacted_to = ev.content.relates_to.event_id.as_str().to_owned();
-                let key = ev.content.relates_to.key.clone();
-
-                // Check if this is a reaction to the join-phase message.
-                let is_join_msg = {
-                    let js = ctx.join_state.lock().await;
-                    js.message_event_id.as_ref().map(|id| id.as_str()) == Some(&reacted_to)
-                };
-
-                if is_join_msg {
-                    // Flag reaction → save language preference AND join the game.
-                    let lang_pref = game::flag_to_lang(&key);
-                    if let Some(lang) = lang_pref {
-                        // Save language preference.
-                        {
-                            let mut st = ctx.state.lock().await;
-                            st.user_langs
-                                .insert(ev.sender.as_str().to_owned(), lang.to_owned());
-                            st.save(&ctx.state_path).await.ok();
-                        }
-                        // Flag = join: add to participants and open DM.
-                        {
-                            let mut js = ctx.join_state.lock().await;
-                            js.participants.insert(ev.sender.clone());
-                        }
-                    }
-                }
-            }
+    // Free-guess answer: !guess <location>  (fallback for main room)
+    if body.to_lowercase().starts_with("!guess ") {
+        let query = body["!guess ".len()..].trim().to_owned();
+        if !query.is_empty() {
+            free_guess(ctx, event, query).await;
         }
-    });
+        return;
+    }
+
+    if let (Some(reply), Some(ev)) = (
+        command_reply(ctx, &event.sender, body).await,
+        event.message_event(),
+    ) {
+        let content = mxbot_common::format::Message::text(reply).answer_in_thread(&ev);
+        send::post(&event.room, &content, &SendKey::fresh())
+            .await
+            .ok();
+    }
+}
+
+/// `!guess <query>` in the game room: placed and recorded if a guess is open, answered either
+/// way.
+async fn free_guess(ctx: &BotContext, event: &Event, query: String) {
+    let sender = &event.sender;
+    let user = sender.as_str().to_owned();
+    let max_g = ctx.config.schedule.max_guesses_per_player;
+    let msg = match game::geocode(&query).await {
+        Some((lat, lon)) => {
+            // None = no guess open right now.
+            let accepted = {
+                let mut ag = ctx.active_game.lock().await;
+                ag.as_mut().map(|g| {
+                    g.record_free_guess(
+                        user,
+                        game::FreeGuess {
+                            text: query.clone(),
+                            lat,
+                            lon,
+                            submitted_at: chrono::Utc::now(),
+                        },
+                        max_g,
+                    )
+                })
+            };
+            if accepted == Some(true) {
+                game::persist_guesses(&ctx.state, &ctx.state_path, &ctx.active_game).await;
+            }
+            guess_answer(sender, &query, accepted)
+        }
+        None => guess_not_found(sender, &query),
+    };
+    send::post(&event.room, &msg, &SendKey::fresh()).await.ok();
+}
+
+async fn on_reaction(ctx: &BotContext, event: &Event, reaction: &Reaction) {
+    // An admin's tap in their direct chat joins nothing.
+    if event.console {
+        return;
+    }
+    // Check if this is a reaction to the join-phase message.
+    let is_join_msg = {
+        let js = ctx.join_state.lock().await;
+        js.message_event_id.as_ref() == Some(&reaction.target)
+    };
+    if !is_join_msg {
+        return;
+    }
+    // Flag reaction → save language preference AND join the game.
+    if let Some(lang) = game::flag_to_lang(&reaction.key) {
+        {
+            let mut st = ctx.state.lock().await;
+            st.user_langs
+                .insert(event.sender.as_str().to_owned(), lang.to_owned());
+            st.save(&ctx.state_path).await.ok();
+        }
+        ctx.join_state
+            .lock()
+            .await
+            .participants
+            .insert(event.sender.clone());
+    }
 }

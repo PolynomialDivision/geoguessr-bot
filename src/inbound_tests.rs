@@ -7,7 +7,7 @@ use mxbot_common::{
         events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, RoomId,
         TransactionId, UserId,
     },
-    testing::{events, security, sync_timeline, Homeserver},
+    testing::{deliver, events, security, Homeserver},
 };
 
 const GAME: &str = "!game:example.org";
@@ -22,6 +22,7 @@ struct Geo {
     server: Homeserver,
     bot: Bot,
     ctx: BotContext,
+    inbound: mxbot_common::dispatch::Inbound,
     store: PathBuf,
 }
 
@@ -81,11 +82,12 @@ async fn geo_bot() -> Geo {
         web_tokens: web::new_token_store(),
         web_public_url: None,
     };
-    install_handlers(&bot, &ctx);
+    let inbound = inbound(&bot, &ctx).start().await.unwrap();
     Geo {
         server,
         bot,
         ctx,
+        inbound,
         store,
     }
 }
@@ -93,14 +95,14 @@ async fn geo_bot() -> Geo {
 impl Geo {
     /// `events` in `room`, one sync, handled.
     async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        sync_timeline(
+        deliver(
             self.server.server(),
             &self.bot.client,
+            &self.inbound,
             room(room_id),
             events,
         )
         .await;
-        self.server.settle().await;
     }
 
     /// What the bot sent, as (room, first line, relation type), sorted.
@@ -310,4 +312,18 @@ async fn a_flag_on_the_join_message_joins_and_sets_the_language() {
         )
     );
     assert_eq!(geo.sent().await, []);
+}
+
+#[tokio::test]
+async fn a_guess_the_server_sends_twice_is_answered_once() {
+    let geo = geo_bot().await;
+    let guessed = || {
+        from(GAME, ALICE)
+            .text_msg("!guess 52.5, 13.4")
+            .event_id(event_id!("$guessed"))
+            .into_raw_sync()
+    };
+    geo.deliver(GAME, vec![guessed()]).await;
+    geo.deliver(GAME, vec![guessed()]).await;
+    assert_eq!(geo.sent().await, [line(GAME, NO_GUESS_OPEN, "-")]);
 }
