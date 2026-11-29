@@ -333,3 +333,78 @@ async fn a_guess_the_server_sends_twice_is_answered_once() {
     geo.deliver(GAME, vec![guessed()]).await;
     assert_eq!(geo.sent().await, [line(GAME, NO_GUESS_OPEN, "-")]);
 }
+
+/// How long the place of Alice's guess takes to look up: longer than the time left.
+const SLOW_LOOKUP: Duration = Duration::from_millis(1500);
+
+#[tokio::test]
+async fn two_guesses_just_before_the_end_count_though_one_place_takes_longer_than_the_time_left() {
+    use mxbot_common::testing::wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+    use std::collections::HashMap;
+    let nominatim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"[{"lat":"52.52","lon":"13.40"}]"#)
+                .set_delay(SLOW_LOOKUP),
+        )
+        .mount(&nominatim)
+        .await;
+    let geo = geo_bot_looking_up_at(&nominatim.uri()).await;
+    *geo.ctx.active_game.lock().await = Some(game::ActiveGame::free_guess(
+        event_id!("$prompt").to_owned(),
+        HashMap::new(),
+        48.13,
+        11.58,
+    ));
+    let has_guessed = |who: &'static str| {
+        let ctx = geo.ctx.clone();
+        async move {
+            let ag = ctx.active_game.lock().await;
+            ag.as_ref().is_some_and(|g| {
+                let game::ActiveGameMode::FreeGuess { guesses, .. } = &g.mode;
+                guesses.contains_key(who)
+            })
+        }
+    };
+    let ((), (bob_in_time, closed_at, guesses)) = tokio::join!(
+        geo.deliver(
+            GAME,
+            vec![
+                from(GAME, ALICE)
+                    .text_msg("!guess Berlin")
+                    .event_id(event_id!("$alice-guess"))
+                    .into_raw_sync(),
+                from(GAME, BOB)
+                    .text_msg("!guess 48.1, 11.6")
+                    .event_id(event_id!("$bob-guess"))
+                    .into_raw_sync(),
+            ],
+        ),
+        async {
+            // the time is up while Alice's place is still being looked up
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let bob_in_time = has_guessed(BOB).await;
+            let closed_at = chrono::Utc::now();
+            (bob_in_time, closed_at, game::close_guesses(&geo.ctx).await)
+        }
+    );
+    assert!(bob_in_time, "Bob's guess waited for Alice's lookup");
+    let mut who: Vec<_> = guesses.keys().cloned().collect();
+    who.sort();
+    assert_eq!(who, [ALICE, BOB]);
+    // counted as of when it came, not when its place was found
+    assert!(guesses[ALICE].submitted_at < closed_at);
+    assert_eq!((guesses[ALICE].lat, guesses[ALICE].lon), (52.52, 13.40));
+    assert_eq!(
+        geo.sent().await,
+        [
+            line(GAME, "✅ alice, your guess \"Berlin\" is in.", "-"),
+            line(GAME, "✅ bob, your guess \"48.1, 11.6\" is in.", "-"),
+        ]
+    );
+}

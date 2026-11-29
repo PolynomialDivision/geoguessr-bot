@@ -75,6 +75,11 @@ pub struct FreeGuess {
 pub struct ActiveGame {
     pub event_id: OwnedEventId,
     pub mode: ActiveGameMode,
+    /// The time is up: a guess that comes now is too late (one that came in time and whose
+    /// place is still being looked up counts).
+    pub closed: bool,
+    /// Room guesses that came while it was open and whose places are being looked up.
+    pub placing: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +106,8 @@ impl ActiveGame {
                 actual_lat,
                 actual_lon,
             },
+            closed: false,
+            placing: 0,
         }
     }
 
@@ -1082,12 +1089,56 @@ async fn restore_web_links(
     true
 }
 
-/// The time of the open guess is up: its guesses, and no guess open any more.
+/// How long closing a guess waits for the room guesses that came in time and whose places
+/// are still being looked up (a lookup gives up after 20 s).
+const PLACING_GRACE: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// A room guess came (`!guess`): the open guess it counts for, held open for it until
+/// [`placed`]; `None` if no guess is open or its time is up.
+pub async fn start_placing(active_game: &Mutex<Option<ActiveGame>>) -> Option<OwnedEventId> {
+    let mut ag = active_game.lock().await;
+    let game = ag.as_mut().filter(|g| !g.closed)?;
+    game.placing += 1;
+    Some(game.event_id.clone())
+}
+
+/// The place of a room guess that came for `came_for` ([`start_placing`]) is looked up
+/// (`guess`: `None` if not found): recorded on that guess, even if its time is up meanwhile.
+/// `None`: no guess was open when it came, or that one was ended.
+pub async fn placed(
+    active_game: &Mutex<Option<ActiveGame>>,
+    came_for: Option<&OwnedEventId>,
+    user_id: String,
+    guess: Option<FreeGuess>,
+    max_guesses: u32,
+) -> Option<bool> {
+    let came_for = came_for?;
+    let mut ag = active_game.lock().await;
+    let game = ag.as_mut().filter(|g| &g.event_id == came_for)?;
+    game.placing = game.placing.saturating_sub(1);
+    Some(game.record_free_guess(user_id, guess?, max_guesses))
+}
+
+/// The time of the open guess is up: no guess is taken any more, the ones that came in time
+/// are placed (waiting [`PLACING_GRACE`] at most), and its guesses come back.
 pub async fn close_guesses(ctx: &BotContext) -> HashMap<String, FreeGuess> {
-    let mut ag = ctx.active_game.lock().await;
-    match ag.take().map(|g| g.mode) {
-        Some(ActiveGameMode::FreeGuess { guesses, .. }) => guesses,
-        _ => HashMap::new(),
+    let until = tokio::time::Instant::now() + PLACING_GRACE;
+    loop {
+        {
+            let mut ag = ctx.active_game.lock().await;
+            match ag.as_mut() {
+                Some(game) if game.placing > 0 && tokio::time::Instant::now() < until => {
+                    game.closed = true;
+                }
+                _ => {
+                    return match ag.take().map(|g| g.mode) {
+                        Some(ActiveGameMode::FreeGuess { guesses, .. }) => guesses,
+                        _ => HashMap::new(),
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 

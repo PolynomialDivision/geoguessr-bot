@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::Result;
 use mxbot_common::{
-    dispatch::{Event, InboundBuilder, Reaction, Rooms, Said},
+    dispatch::{Event, InboundBuilder, Lanes, Reaction, Rooms, Said},
     format::Text,
     matrix_sdk::{
         ruma::{OwnedEventId, OwnedRoomId, OwnedUserId},
@@ -353,6 +353,10 @@ fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
     let (messages, reactions) = (ctx.clone(), ctx.clone());
     bot.inbound()
         .rooms(Rooms::only([ctx.room_id.clone()]))
+        // a player's events in order; players do not wait for each other's place lookups
+        .lanes(Lanes::by(|event| {
+            format!("{} {}", event.room.room_id(), event.sender)
+        }))
         .on_message(move |event: Event, said: Said| {
             let ctx = messages.clone();
             async move { on_message(&ctx, &event, &said).await }
@@ -405,30 +409,28 @@ async fn on_message(ctx: &BotContext, event: &Event, said: &Said) {
     }
 }
 
-/// `!guess <query>` in the game room: placed and recorded if a guess is open, answered either
-/// way.
+/// `!guess <query>` in the game room: placed and recorded if a guess was open when it came
+/// (also if its time is up while the place is looked up), answered either way.
 async fn free_guess(ctx: &BotContext, event: &Event, query: String) {
     let sender = &event.sender;
-    let user = sender.as_str().to_owned();
-    let max_g = ctx.config.schedule.max_guesses_per_player;
-    let msg = match game::geocode(&ctx.nominatim, &query).await {
-        Some((lat, lon)) => {
-            // None = no guess open right now.
-            let accepted = {
-                let mut ag = ctx.active_game.lock().await;
-                ag.as_mut().map(|g| {
-                    g.record_free_guess(
-                        user,
-                        game::FreeGuess {
-                            text: query.clone(),
-                            lat,
-                            lon,
-                            submitted_at: chrono::Utc::now(),
-                        },
-                        max_g,
-                    )
-                })
-            };
+    let came = chrono::Utc::now();
+    let came_for = game::start_placing(&ctx.active_game).await;
+    let place = game::geocode(&ctx.nominatim, &query).await;
+    let accepted = game::placed(
+        &ctx.active_game,
+        came_for.as_ref(),
+        sender.as_str().to_owned(),
+        place.map(|(lat, lon)| game::FreeGuess {
+            text: query.clone(),
+            lat,
+            lon,
+            submitted_at: came,
+        }),
+        ctx.config.schedule.max_guesses_per_player,
+    )
+    .await;
+    let msg = match place {
+        Some(_) => {
             if accepted == Some(true) {
                 game::persist_guesses(&ctx.state, &ctx.state_path, &ctx.active_game).await;
             }

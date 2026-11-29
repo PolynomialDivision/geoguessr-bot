@@ -172,10 +172,10 @@ async fn submit_guess(
         return (StatusCode::OK, Json(SubmitResponse { geocoded })).into_response();
     }
 
-    // None = this guess has already closed.
+    // None = this guess has already closed (or its time is up).
     let accepted = {
         let mut ag = ws.active_game.lock().await;
-        ag.as_mut().map(|g| {
+        ag.as_mut().filter(|g| !g.closed).map(|g| {
             g.record_free_guess(
                 tok.user_id.as_str().to_owned(),
                 FreeGuess {
