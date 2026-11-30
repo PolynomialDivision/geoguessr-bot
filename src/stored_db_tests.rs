@@ -332,3 +332,168 @@ async fn a_database_from_before_missed_guesses_is_read_and_played_on() {
 async fn a_database_from_before_the_rename_is_read_and_played_on() {
     the_bot_takes_over(Created::BeforeTheRename).await;
 }
+
+/// The tables, indexes and their SQL as SQLite keeps them, without the migrations' own table.
+fn schema(path: &Path) -> Vec<(String, String, Option<String>)> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_master
+             WHERE tbl_name != 'schema_migrations' ORDER BY type, name",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+fn applied_migrations(path: &Path) -> Vec<i64> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT version FROM schema_migrations ORDER BY version")
+        .unwrap();
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+#[tokio::test]
+async fn migration_1_keeps_a_database_of_the_image_before_and_makes_the_same_on_an_empty_one() {
+    let dir = tempfile::tempdir().unwrap();
+    for created in [
+        Created::ByTheImageBefore,
+        Created::BeforeMissed,
+        Created::BeforeTheRename,
+    ] {
+        let path = dir.path().join(format!("{created:?}.db"));
+        left_by_the_image_before(&path, created);
+        let before = schema(&path);
+        drop(db::open(&path).await.unwrap());
+        assert_eq!(schema(&path), before, "{created:?}");
+        assert_eq!(applied_migrations(&path), [1], "{created:?}");
+    }
+    let empty = dir.path().join("empty.db");
+    drop(db::open(&empty).await.unwrap());
+    assert_eq!(
+        schema(&empty),
+        schema(&dir.path().join("ByTheImageBefore.db"))
+    );
+    assert_eq!(applied_migrations(&empty), [1]);
+}
+
+/// How the image before opened its database (`Db::open` and `Db::migrate` before
+/// `mxbot_common::sqlite`): rename an `images` table, apply `schema.sql` (the tables of
+/// [`Created::ByTheImageBefore`], each `IF NOT EXISTS`), add `answers.missed` if it is missing.
+fn opened_by_the_image_before(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    let has_images = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='images'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+    if has_images {
+        conn.execute_batch(
+            "
+            ALTER TABLE images  RENAME TO guesses;
+            ALTER TABLE guesses RENAME COLUMN image_num  TO guess_num;
+            ALTER TABLE answers RENAME COLUMN image_id   TO guess_id;
+            ALTER TABLE rounds  RENAME COLUMN n_images   TO n_guesses;
+        ",
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        &tables(Created::ByTheImageBefore).replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "),
+    )
+    .unwrap();
+    let has_missed_col = conn
+        .prepare("PRAGMA table_info(answers)")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .any(|name| name == "missed");
+    if !has_missed_col {
+        conn.execute(
+            "ALTER TABLE answers ADD COLUMN missed INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_image_before_opens_a_database_this_one_opened_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    for created in [
+        None,
+        Some(Created::ByTheImageBefore),
+        Some(Created::BeforeMissed),
+        Some(Created::BeforeTheRename),
+    ] {
+        let path = dir.path().join(format!("{created:?}.db"));
+        if let Some(created) = created {
+            left_by_the_image_before(&path, created);
+        }
+        let db = db::open(&path).await.unwrap();
+        let round = db.start_round("!game:example.org", 1, "@alice:example.org");
+        round.await.unwrap();
+        drop(db);
+        let after = schema(&path);
+
+        // rolled back: the image before opens it, and the update again after that
+        opened_by_the_image_before(&path);
+        assert_eq!(schema(&path), after, "{created:?}");
+        let db = db::open(&path).await.unwrap();
+        let rounds = if created.is_some() { 2 } else { 1 };
+        assert_eq!(db.round_count().await.unwrap(), rounds, "{created:?}");
+    }
+}
+
+/// A database from before `answers.missed` that no image brought up to date: `answers` without
+/// it, and before the rename also `images`.
+fn never_brought_up_to_date(path: &Path, renamed: bool) {
+    let answers = ANSWERS_UP_TO_SCORE.replace("{guesses}", "guesses");
+    let mut tables = format!(
+        "{PLAYERS};\n{ROUNDS};\nCREATE TABLE guesses{GUESSES_COLUMNS};\n\
+         CREATE TABLE answers{answers}\n    UNIQUE(guess_id, user_id)\n);\n{ROUND_SCORES};"
+    );
+    if !renamed {
+        for (now, then) in [
+            ("CREATE TABLE guesses", "CREATE TABLE images"),
+            ("REFERENCES guesses(id)", "REFERENCES images(id)"),
+            ("guess_num ", "image_num "),
+            ("guess_id ", "image_id "),
+            ("UNIQUE(guess_id", "UNIQUE(image_id"),
+            ("n_guesses    ", "n_images     "),
+        ] {
+            tables = tables.replace(now, then);
+        }
+    }
+    Connection::open(path)
+        .unwrap()
+        .execute_batch(&tables)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_database_no_image_brought_up_to_date_is_refused_as_it_was_until_the_image_before_did() {
+    let dir = tempfile::tempdir().unwrap();
+    for renamed in [true, false] {
+        let path = dir.path().join(format!("renamed-{renamed}.db"));
+        never_brought_up_to_date(&path, renamed);
+        let before = schema(&path);
+        let error = format!("{:#}", db::open(&path).await.err().unwrap());
+        assert!(error.starts_with("Applying migration 1"), "{error}");
+        assert_eq!(schema(&path), before, "renamed: {renamed}");
+        assert!(applied_migrations(&path).is_empty());
+
+        // the image before brings it up to date, then this one opens it
+        opened_by_the_image_before(&path);
+        let db = db::open(&path).await.unwrap();
+        assert_eq!(db.round_count().await.unwrap(), 0);
+    }
+}

@@ -1,19 +1,20 @@
-//! SQLite persistence layer (analytics + leaderboard).
+//! SQLite persistence layer (analytics + leaderboard), on `mxbot_common::sqlite`: one
+//! connection used off the runtime, numbered migrations.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use mxbot_common::sqlite;
 use rusqlite::{params, Connection};
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::{Arc, Mutex},
-};
-use tracing::info;
+use std::{collections::HashMap, path::Path};
 
 use crate::duels::Entry;
 
+/// The bot's migrations. Never edit one that has shipped: add the next.
+pub(crate) const MIGRATIONS: &sqlite::Migrations =
+    &[(1, include_str!("../migrations/001_schema.sql"))];
+
 pub struct Db {
-    conn: Arc<Mutex<Connection>>,
+    db: sqlite::Db,
 }
 
 // ── Result types ──────────────────────────────────────────────────────────────
@@ -59,110 +60,25 @@ pub struct AnswerRecord {
     pub changed_answer: bool,
 }
 
-// ── spawn_blocking helper ─────────────────────────────────────────────────────
-
 impl Db {
+    /// Run `f` on the connection, off the runtime.
     async fn run<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = conn
-                .lock()
-                .map_err(|_| anyhow::anyhow!("DB lock poisoned"))?;
-            f(&mut guard)
-        })
-        .await
-        .context("spawn_blocking")?
+        self.db.run(f).await
     }
 }
 
-// ── Open + migrate ────────────────────────────────────────────────────────────
+// ── Open ──────────────────────────────────────────────────────────────────────
 
-/// The bot's database at `path`, opened and brought to the current schema.
+/// The bot's database at `path`, opened and brought to the current schema. A database from a
+/// newer image is refused.
 pub async fn open(path: &Path) -> Result<Db> {
-    let db = Db::open(path).await?;
-    db.migrate().await?;
-    Ok(db)
-}
-
-impl Db {
-    pub async fn open(path: &Path) -> Result<Self> {
-        let path = path.to_owned();
-        let conn = tokio::task::spawn_blocking(move || {
-            Connection::open(&path).context("Opening SQLite database")
-        })
-        .await
-        .context("spawn_blocking open")??;
-
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
-    }
-
-    pub async fn migrate(&self) -> Result<()> {
-        // Step 1: rename old tables/columns if the DB was created before the
-        //         "images → guesses" rename.  All ALTER TABLE ops are idempotent:
-        //         we check sqlite_master first, so they only run once.
-        self.run(|conn| {
-            let has_images: bool = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='images'",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                > 0;
-
-            if has_images {
-                info!("DB migration: renaming 'images' table → 'guesses'");
-                conn.execute_batch(
-                    "
-                    ALTER TABLE images  RENAME TO guesses;
-                    ALTER TABLE guesses RENAME COLUMN image_num  TO guess_num;
-                    ALTER TABLE answers RENAME COLUMN image_id   TO guess_id;
-                    ALTER TABLE rounds  RENAME COLUMN n_images   TO n_guesses;
-                ",
-                )?;
-            }
-            Ok(())
-        })
-        .await?;
-
-        // Step 2: apply the current schema (CREATE TABLE IF NOT EXISTS, safe to re-run).
-        let schema = include_str!("../migrations/schema.sql");
-        self.run(move |conn| {
-            conn.execute_batch(schema).context("Applying schema")?;
-            info!("Database schema OK");
-            Ok(())
-        })
-        .await?;
-
-        // Step 3: add `answers.missed` for databases created before it existed.
-        // `CREATE TABLE IF NOT EXISTS` in step 2 doesn't retroactively add
-        // columns to an already-existing table, so existing installs need an
-        // explicit ALTER. Checked via PRAGMA table_info rather than catching
-        // the "duplicate column" error, so this doesn't depend on how a given
-        // SQLite/rusqlite version reports that error.
-        self.run(|conn| {
-            let has_missed_col = conn
-                .prepare("PRAGMA table_info(answers)")?
-                .query_map([], |r| r.get::<_, String>(1))?
-                .filter_map(|r| r.ok())
-                .any(|name| name == "missed");
-            if !has_missed_col {
-                info!("DB migration: adding answers.missed column");
-                conn.execute(
-                    "ALTER TABLE answers ADD COLUMN missed INTEGER NOT NULL DEFAULT 0",
-                    [],
-                )?;
-            }
-            Ok(())
-        })
-        .await
-    }
+    Ok(Db {
+        db: sqlite::Db::open(path, MIGRATIONS, sqlite::Options::default()).await?,
+    })
 }
 
 // ── Round lifecycle ───────────────────────────────────────────────────────────
@@ -784,11 +700,8 @@ mod tests {
 
     /// Build an in-memory Db with the current schema applied.
     async fn mem_db() -> Db {
-        let conn = Connection::open_in_memory().expect("in-memory db");
-        conn.execute_batch(include_str!("../migrations/schema.sql"))
-            .expect("schema");
         Db {
-            conn: Arc::new(Mutex::new(conn)),
+            db: sqlite::Db::from_connection(sqlite::memory_connection(MIGRATIONS).unwrap()),
         }
     }
 
@@ -1111,113 +1024,6 @@ mod tests {
         db.record_missed_guesses(guess_id, round_id, &[])
             .await
             .unwrap();
-    }
-
-    // ── Migration: existing data keeps working ──────────────────────────────
-
-    /// Simulates a database created before the `answers.missed` column
-    /// existed, then runs the real `migrate()` and checks old data survives
-    /// and the leaderboard query (which now depends on `missed`) still works.
-    #[tokio::test]
-    async fn migration_adds_missed_column_to_pre_existing_database() {
-        let conn = Connection::open_in_memory().expect("in-memory db");
-        conn.execute_batch(
-            "CREATE TABLE players (
-                user_id      TEXT PRIMARY KEY,
-                first_seen_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                last_seen_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-            );
-            CREATE TABLE rounds (
-                id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                room_id      TEXT NOT NULL,
-                n_guesses    INTEGER NOT NULL,
-                triggered_by TEXT NOT NULL,
-                started_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                ended_at     TEXT
-            );
-            CREATE TABLE guesses (
-                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-                round_id            INTEGER NOT NULL REFERENCES rounds(id),
-                guess_num           INTEGER NOT NULL,
-                country             TEXT NOT NULL,
-                region              TEXT NOT NULL,
-                city                TEXT,
-                source              TEXT NOT NULL,
-                attribution         TEXT,
-                choices             TEXT NOT NULL DEFAULT '[]',
-                correct_index       INTEGER NOT NULL DEFAULT 0,
-                answer_timeout_secs INTEGER NOT NULL DEFAULT 90,
-                actual_lat          REAL,
-                actual_lon          REAL,
-                matrix_event_id     TEXT,
-                asked_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                n_answers_received  INTEGER,
-                n_correct           INTEGER
-            );
-            CREATE TABLE answers (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                guess_id      INTEGER NOT NULL REFERENCES guesses(id),
-                round_id      INTEGER NOT NULL REFERENCES rounds(id),
-                user_id       TEXT NOT NULL,
-                choice_index  INTEGER NOT NULL DEFAULT 0,
-                is_correct    INTEGER NOT NULL DEFAULT 0,
-                source        TEXT NOT NULL DEFAULT 'reaction',
-                submitted_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                changed_answer INTEGER NOT NULL DEFAULT 0,
-                guess_text    TEXT,
-                guess_lat     REAL,
-                guess_lon     REAL,
-                distance_km   REAL,
-                score         INTEGER,
-                UNIQUE(guess_id, user_id)
-            );
-            CREATE TABLE round_scores (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                round_id      INTEGER NOT NULL REFERENCES rounds(id),
-                user_id       TEXT NOT NULL,
-                correct_count INTEGER NOT NULL DEFAULT 0,
-                total_count   INTEGER NOT NULL DEFAULT 0,
-                total_score   INTEGER NOT NULL DEFAULT 0,
-                UNIQUE(round_id, user_id)
-            );
-            INSERT INTO rounds (id, room_id, n_guesses, triggered_by)
-                VALUES (1, '!legacy:example.com', 1, 'test');
-            INSERT INTO guesses (id, round_id, guess_num, country, region, source)
-                VALUES (1, 1, 1, 'Spain', 'Europe', 'test');
-            INSERT INTO answers (guess_id, round_id, user_id, guess_text, guess_lat, guess_lon, distance_km, score)
-                VALUES (1, 1, '@old-timer:example.com', 'Madrid', 40.4, -3.7, 5.0, 4900);
-            INSERT INTO round_scores (round_id, user_id, total_count, total_score)
-                VALUES (1, '@old-timer:example.com', 1, 4900);
-            ",
-        )
-        .unwrap();
-        let db = Db {
-            conn: Arc::new(Mutex::new(conn)),
-        };
-
-        db.migrate().await.unwrap();
-
-        // Old data survives, defaults to missed=0, and is read back as a real
-        // guess by the duel query that now depends on that column.
-        let rows = db.duel_entries(None).await.unwrap();
-        let old = rows
-            .iter()
-            .find(|e| e.user_id == "@old-timer:example.com")
-            .unwrap();
-        assert_eq!(old.dist_km, Some(5.0));
-
-        // And the new missed-guess write path works on the migrated table.
-        let guess_id = db.find_guess_id(1, 1).await.unwrap();
-        db.record_missed_guesses(guess_id, 1, &["@newcomer:example.com".to_owned()])
-            .await
-            .unwrap();
-
-        // And a period filter also works against the migrated table.
-        let since = "2000-01-01T00:00:00.000Z".parse::<DateTime<Utc>>().unwrap();
-        let rows = db.duel_entries(Some(since)).await.unwrap();
-        assert!(rows
-            .iter()
-            .any(|e| e.user_id == "@newcomer:example.com" && e.dist_km.is_none()));
     }
 
     // ── Periods ───────────────────────────────────────────────────────────────

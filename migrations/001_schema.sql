@@ -1,4 +1,6 @@
--- GeoGuessr bot schema (single consolidated file, no migration history needed).
+-- Migration 1 (mxbot_common::sqlite): the tables as the image before numbered migrations left
+-- them. On a database of that image it changes nothing (IF NOT EXISTS); on an empty one it
+-- creates the same tables.
 
 CREATE TABLE IF NOT EXISTS players (
     user_id      TEXT PRIMARY KEY,
@@ -66,3 +68,7 @@ CREATE TABLE IF NOT EXISTS round_scores (
     total_score   INTEGER NOT NULL DEFAULT 0,
     UNIQUE(round_id, user_id)
 );
+
+-- A database from before `answers.missed` (August 2026) that no image brought up to date: this
+-- migration fails and leaves it as it was, instead of the bot reading it with half a schema.
+SELECT missed FROM answers LIMIT 0;
