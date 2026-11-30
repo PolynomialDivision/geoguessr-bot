@@ -41,6 +41,8 @@ mod web;
 
 #[cfg(test)]
 mod inbound_tests;
+#[cfg(test)]
+mod scheduler_tests;
 
 use config::Config;
 use game::ActiveGame;

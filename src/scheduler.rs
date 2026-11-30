@@ -1,4 +1,6 @@
-use chrono::{NaiveDate, NaiveDateTime, Timelike};
+use std::future::Future;
+
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike, Utc};
 use matrix_sdk::Client;
 use mxbot_common::{matrix_sdk, supervise::Alive};
 use tracing::{error, info, warn};
@@ -8,13 +10,77 @@ use crate::{config::ScheduleConfig, game::GameOverrides, state::ScheduledOnce, B
 /// A round a minute.
 const ROUND: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// A round the scheduler starts.
+pub(crate) enum Game {
+    /// The daily game of this slot ("HH:MM").
+    Slot(String),
+    /// A one-time game (`!schedulegeo`) with its overrides.
+    Once(GameOverrides),
+}
+
+/// How the scheduler starts a round: [`Spawn`] in the bot, a recorder in tests.
+pub(crate) trait Start {
+    fn start(&mut self, game: Game) -> impl Future<Output = ()>;
+}
+
+/// Starts the round as a task of its own, abortable with `!stopgeo`.
+pub(crate) struct Spawn {
+    pub(crate) ctx: BotContext,
+    pub(crate) client: Client,
+}
+
+impl Start for Spawn {
+    async fn start(&mut self, game: Game) {
+        let (ctx, client) = (self.ctx.clone(), self.client.clone());
+        let handle = match game {
+            Game::Slot(slot) => tokio::spawn(async move {
+                if let Err(e) = crate::game::start_round(ctx, client, false, Some(slot), None).await
+                {
+                    error!("Game error: {e}");
+                }
+            }),
+            Game::Once(overrides) => tokio::spawn(async move {
+                if let Err(e) =
+                    crate::game::start_round(ctx, client, false, None, Some(overrides)).await
+                {
+                    error!("One-time game error: {e}");
+                }
+            }),
+        };
+        *self.ctx.round_abort.lock().await = Some(handle.abort_handle());
+    }
+}
+
+/// The scheduler of the daily and the one-time games: one round at a time of one's choice.
+#[cfg(test)]
+pub(crate) struct Scheduler<S> {
+    ctx: BotContext,
+    start: S,
+}
+
+#[cfg(test)]
+impl<S: Start> Scheduler<S> {
+    pub(crate) fn new(ctx: BotContext, start: S) -> Self {
+        Self { ctx, start }
+    }
+
+    /// One round at `now`.
+    pub(crate) async fn round(&mut self, now: DateTime<Utc>) {
+        tick(&self.ctx, now, &mut self.start).await.unwrap();
+    }
+}
+
 pub async fn run(ctx: BotContext, client: Client, alive: Alive) {
     info!("GeoGuessr scheduler started");
     // For the status file: a round should succeed every minute.
     alive.expect_every(ROUND);
+    let mut spawn = Spawn {
+        ctx: ctx.clone(),
+        client,
+    };
     loop {
         alive.tick();
-        match tick(&ctx, &client).await {
+        match tick(&ctx, chrono::Utc::now(), &mut spawn).await {
             Ok(true) => alive.ok(),
             Ok(false) => alive.idle(),
             Err(e) => {
@@ -103,9 +169,13 @@ fn missed(now: NaiveDateTime, date: NaiveDate, fire_secs: i64) -> bool {
     (now - fire).num_seconds() >= CATCH_UP_SECS
 }
 
-/// One scheduler round; `true` when it started a game.
-async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<bool> {
-    let local_now = chrono::Utc::now().with_timezone(&ctx.config.schedule.timezone);
+/// One scheduler round at `now`; `true` when it started a game.
+async fn tick(
+    ctx: &BotContext,
+    now: DateTime<Utc>,
+    start: &mut impl Start,
+) -> anyhow::Result<bool> {
+    let local_now = now.with_timezone(&ctx.config.schedule.timezone);
     let local_date = local_now.date_naive();
     let now = local_now.naive_local();
     let offset = ctx.config.schedule.reminder_before_secs as i64;
@@ -160,15 +230,7 @@ async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<bool> {
 
         info!("Scheduled game firing for slot {time_str}");
         round_spawned = true;
-        let ctx2 = ctx.clone();
-        let client2 = client.clone();
-        let slot = time_str.clone();
-        let handle = tokio::spawn(async move {
-            if let Err(e) = crate::game::start_round(ctx2, client2, false, Some(slot), None).await {
-                error!("Game error: {e}");
-            }
-        });
-        *ctx.round_abort.lock().await = Some(handle.abort_handle());
+        start.start(Game::Slot(time_str.clone())).await;
     }
 
     // ── One-time games (!schedulegeo) ─────────────────────────────────────────
@@ -246,21 +308,12 @@ async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<bool> {
             entry.game_time
         );
         round_spawned = true;
-        let ctx2 = ctx.clone();
-        let client2 = client.clone();
         let overrides = GameOverrides {
             reminder_before_secs: entry.reminder_before_secs,
             answer_timeout_secs: entry.answer_timeout_secs,
             guesses_per_round: entry.guesses_per_round,
         };
-        let handle = tokio::spawn(async move {
-            if let Err(e) =
-                crate::game::start_round(ctx2, client2, false, None, Some(overrides)).await
-            {
-                error!("One-time game error: {e}");
-            }
-        });
-        *ctx.round_abort.lock().await = Some(handle.abort_handle());
+        start.start(Game::Once(overrides)).await;
     }
 
     Ok(round_spawned)

@@ -18,12 +18,12 @@ const ALICE: &str = "@alice:example.org";
 const BOB: &str = "@bob:example.org";
 const CAROL: &str = "@carol:example.org";
 
-struct Geo {
+pub(crate) struct Geo {
     server: Homeserver,
     bot: Bot,
-    ctx: BotContext,
+    pub(crate) ctx: BotContext,
     inbound: mxbot_common::dispatch::Inbound,
-    store: PathBuf,
+    pub(crate) store: PathBuf,
 }
 
 impl Drop for Geo {
@@ -38,7 +38,7 @@ fn room(id: &str) -> &RoomId {
 
 /// The bot in the game room, another room and an admin's direct chat, a join phase open on
 /// `$join`, no round running, receiving as `main` does.
-async fn geo_bot() -> Geo {
+pub(crate) async fn geo_bot() -> Geo {
     geo_bot_looking_up_at(game::NOMINATIM).await
 }
 
