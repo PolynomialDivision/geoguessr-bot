@@ -1142,6 +1142,71 @@ pub async fn close_guesses(ctx: &BotContext) -> HashMap<String, FreeGuess> {
     }
 }
 
+/// A second of a countdown (shorter in tests).
+const ONE_SECOND: tokio::time::Duration = tokio::time::Duration::from_secs(1);
+
+/// The countdown of guess `of` = (guess, guesses) in the main room: its prompt `q_event_id`
+/// edited with a time bar every twentieth of the answer time (15 s to 15 min), from `secs` =
+/// (total, remaining) down, until every participant has guessed (then "All guesses in!").
+/// DMs are not updated (avoids spamming participants). Whether every participant has guessed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn count_down(
+    ctx: &BotContext,
+    client: &Client,
+    q_event_id: &OwnedEventId,
+    participants: &[OwnedUserId],
+    (guess_num, n_total): (u32, u32),
+    web_links: bool,
+    (total_secs, remaining_secs): (u64, u64),
+    second: tokio::time::Duration,
+) -> bool {
+    let seconds = |n: u64| second.saturating_mul(u32::try_from(n).unwrap_or(u32::MAX));
+    // Smooth countdown in the main room: edits the prompt message with a time bar.
+    // DMs are not updated (avoids spamming participants).
+    // Early-exit: after each tick, check if every DM participant has already submitted.
+    let edit_interval = (total_secs / 20).clamp(15, 900);
+    let mut remaining = remaining_secs;
+    let mut all_in = all_submitted(ctx, participants).await;
+
+    while remaining > 0 && !all_in {
+        let sleep_secs = remaining.min(edit_interval);
+        tokio::time::sleep(seconds(sleep_secs)).await;
+        remaining -= sleep_secs;
+
+        all_in = all_submitted(ctx, participants).await;
+        if all_in || remaining == 0 {
+            break;
+        }
+
+        let bar = time_bar(remaining, total_secs);
+        let time_str = format_duration(remaining);
+        let edit_msg = if web_links {
+            outgoing::markup(format!(
+                "🌍 Guess {guess_num}/{n_total} · ⏳ {time_str} {bar}",
+            ))
+        } else {
+            outgoing::markup(format!(
+                "🌍 Guess {guess_num}/{n_total} · ⏳ {time_str} {bar}\n\
+                 📍 Where is this?\n💬 Type **!guess** with a city, a country or lat,lon",
+            ))
+        };
+        if let Some(r) = client.get_room(&ctx.room_id) {
+            // an edit as before: it notifies whom the text names (nobody: no MXIDs in it)
+            let edit = edit_msg.edit(q_event_id, Notify::Everyone);
+            send::post(&r, &edit, &SendKey::fresh()).await.ok();
+        }
+    }
+
+    if all_in {
+        let final_msg = format!("🌍 Guess {guess_num}/{n_total} · ⚡ All guesses in!");
+        if let Some(r) = client.get_room(&ctx.room_id) {
+            let edit = Message::plain(&final_msg).edit(q_event_id, Notify::Everyone);
+            send::post(&r, &edit, &SendKey::fresh()).await.ok();
+        }
+    }
+    all_in
+}
+
 /// Runs the countdown of an open guess, then closes, scores and reveals it.
 #[allow(clippy::too_many_arguments)]
 async fn run_free_guess(
@@ -1166,49 +1231,17 @@ async fn run_free_guess(
         remaining_secs,
     } = opened;
 
-    // Smooth countdown in the main room: edits the prompt message with a time bar.
-    // DMs are not updated (avoids spamming participants).
-    // Early-exit: after each tick, check if every DM participant has already submitted.
-    let edit_interval = (total_secs / 20).clamp(15, 900);
-    let mut remaining = remaining_secs;
-    let mut all_in = all_submitted(ctx, participants).await;
-
-    while remaining > 0 && !all_in {
-        let sleep_secs = remaining.min(edit_interval);
-        tokio::time::sleep(tokio::time::Duration::from_secs(sleep_secs)).await;
-        remaining -= sleep_secs;
-
-        all_in = all_submitted(ctx, participants).await;
-        if all_in || remaining == 0 {
-            break;
-        }
-
-        let bar = time_bar(remaining, total_secs);
-        let time_str = format_duration(remaining);
-        let edit_msg = if web_links {
-            outgoing::markup(format!(
-                "🌍 Guess {guess_num}/{n_total} · ⏳ {time_str} {bar}",
-            ))
-        } else {
-            outgoing::markup(format!(
-                "🌍 Guess {guess_num}/{n_total} · ⏳ {time_str} {bar}\n\
-                 📍 Where is this?\n💬 Type **!guess** with a city, a country or lat,lon",
-            ))
-        };
-        if let Some(r) = client.get_room(&ctx.room_id) {
-            // an edit as before: it notifies whom the text names (nobody: no MXIDs in it)
-            let edit = edit_msg.edit(&q_event_id, Notify::Everyone);
-            send::post(&r, &edit, &SendKey::fresh()).await.ok();
-        }
-    }
-
-    if all_in {
-        let final_msg = format!("🌍 Guess {guess_num}/{n_total} · ⚡ All guesses in!");
-        if let Some(r) = client.get_room(&ctx.room_id) {
-            let edit = Message::plain(&final_msg).edit(&q_event_id, Notify::Everyone);
-            send::post(&r, &edit, &SendKey::fresh()).await.ok();
-        }
-    }
+    count_down(
+        ctx,
+        client,
+        &q_event_id,
+        participants,
+        (guess_num, n_total),
+        web_links,
+        (total_secs, remaining_secs),
+        ONE_SECOND,
+    )
+    .await;
 
     let guesses = close_guesses(ctx).await;
 

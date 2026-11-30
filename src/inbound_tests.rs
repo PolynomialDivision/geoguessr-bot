@@ -627,3 +627,165 @@ async fn every_command_and_its_misspellings_get_the_same_answer() {
     ];
     assert_eq!(got, want);
 }
+
+// ── The countdown bar ──────────────────────────────────────────────────────────
+
+/// The edits the bot sent, as (target, first line of the new body, mentions), oldest first.
+async fn edits(geo: &Geo) -> Vec<(String, String, serde_json::Value)> {
+    geo.server
+        .sent()
+        .await
+        .into_iter()
+        .filter(|sent| sent.rel_type() == Some("m.replace"))
+        .map(|sent| {
+            let body = sent.content["m.new_content"]["body"].as_str().unwrap();
+            (
+                sent.content["m.relates_to"]["event_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                body.lines().next().unwrap().to_owned(),
+                sent.content["m.new_content"]["m.mentions"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// The edits of `geo` as they come, with when (since `start`), until there are `n`.
+async fn watch_edits(
+    geo: &Geo,
+    start: tokio::time::Instant,
+    n: usize,
+) -> Vec<((String, String, serde_json::Value), std::time::Duration)> {
+    let mut seen = Vec::new();
+    while seen.len() < n {
+        for edit in edits(geo).await.into_iter().skip(seen.len()) {
+            seen.push((edit, start.elapsed()));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    seen
+}
+
+#[tokio::test]
+async fn the_prompt_of_an_open_guess_counts_down_every_twentieth_of_its_time() {
+    let geo = geo_bot().await;
+    // the prompt as the state file of the running image names it
+    let open: state::OpenGuess = serde_json::from_value(serde_json::json!({
+        "guess_id": 7,
+        "prompt_event_id": "$prompt-before",
+        "opened_at": "2026-11-30T12:00:00Z",
+    }))
+    .unwrap();
+    let prompt: OwnedEventId = open.prompt_event_id.parse().unwrap();
+    // five minutes to answer, one left; a second is 40 ms here
+    let second = std::time::Duration::from_millis(40);
+    let start = tokio::time::Instant::now();
+    let bar = game::count_down(
+        &geo.ctx,
+        &geo.bot.client,
+        &prompt,
+        &[],
+        (2, 5),
+        false,
+        (300, 60),
+        second,
+    );
+    let (all_in, seen) = tokio::join!(bar, watch_edits(&geo, start, 3));
+    assert!(!all_in);
+
+    let lines: Vec<&str> = seen.iter().map(|((_, line, _), _)| line.as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            "🌍 Guess 2/5 · ⏳ 45s █░░░░░░░░░",
+            "🌍 Guess 2/5 · ⏳ 30s █░░░░░░░░░",
+            "🌍 Guess 2/5 · ⏳ 15s ░░░░░░░░░░",
+        ]
+    );
+    for ((target, _, mentions), _) in &seen {
+        assert_eq!(target, "$prompt-before");
+        assert_eq!(*mentions, serde_json::json!({}), "an edit notifies nobody");
+    }
+    // every 15 seconds, the time to answer over 20 (at least 15 s)
+    for (n, (_, at)) in seen.iter().enumerate() {
+        let due = second * (15 * (n as u32 + 1));
+        assert!(
+            *at >= due && *at < due + second * 3,
+            "edit {n} at {at:?}, due {due:?}"
+        );
+    }
+    assert_eq!(edits(&geo).await.len(), 3, "none at 0 s");
+}
+
+#[tokio::test]
+async fn a_guess_is_taken_while_a_countdown_edit_is_on_its_way_and_ends_the_countdown() {
+    use mxbot_common::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    let geo = geo_bot().await;
+    // the server takes its time with edits
+    Mock::given(matchers::method("PUT"))
+        .and(matchers::path_regex(r"/send/m\.room\.message/"))
+        .and(matchers::body_string_contains("m.replace"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"event_id": "$edit"}))
+                .set_delay(std::time::Duration::from_secs(2)),
+        )
+        .with_priority(1)
+        .mount(geo.server.server().server())
+        .await;
+    *geo.ctx.active_game.lock().await = Some(game::ActiveGame::free_guess(
+        event_id!("$prompt").to_owned(),
+        std::collections::HashMap::new(),
+        48.13,
+        11.58,
+    ));
+    let alice = UserId::parse(ALICE).unwrap();
+    let prompt = event_id!("$prompt").to_owned();
+    let second = std::time::Duration::from_millis(40);
+    let participants = [alice.clone()];
+    let bar = game::count_down(
+        &geo.ctx,
+        &geo.bot.client,
+        &prompt,
+        &participants,
+        (1, 3),
+        false,
+        (300, 300),
+        second,
+    );
+    let guess = async {
+        // the first edit leaves at 15 s (600 ms here) and takes 2 s
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let asked = tokio::time::Instant::now();
+        geo.deliver(
+            GAME,
+            vec![from(GAME, ALICE)
+                .text_msg("!guess 48.1, 11.5")
+                .event_id(event_id!("$guess"))
+                .into_raw_sync()],
+        )
+        .await;
+        let ag = geo.ctx.active_game.lock().await;
+        let taken = ag.as_ref().is_some_and(|g| {
+            let game::ActiveGameMode::FreeGuess { guesses, .. } = &g.mode;
+            guesses.contains_key(ALICE)
+        });
+        (taken, asked.elapsed())
+    };
+    let (all_in, (taken, took)) = tokio::join!(bar, guess);
+    assert!(taken, "the guess counts");
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "not after the edit: {took:?}"
+    );
+    assert!(all_in);
+    let lines: Vec<String> = edits(&geo).await.into_iter().map(|e| e.1).collect();
+    assert_eq!(
+        lines,
+        [
+            "🌍 Guess 1/3 · ⏳ 4m 45s █████████░",
+            "🌍 Guess 1/3 · ⚡ All guesses in!"
+        ]
+    );
+}
