@@ -9,7 +9,8 @@ use mxbot_common::format::html_escape;
 use mxbot_common::matrix_sdk;
 use mxbot_common::{
     format::Notify,
-    send::{self, SendKey},
+    live::{Edited, Given, Live, View},
+    outbox::memory::MemoryStore,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -72,12 +73,21 @@ pub struct WebState {
     /// The state file: every accepted guess is written there so a restart keeps it.
     pub state: Arc<Mutex<crate::state::State>>,
     pub state_path: std::path::PathBuf,
-    pub client: Client,
     pub room_id: OwnedRoomId,
     /// 0 = unlimited updates; >0 = only the first submission counts.
     pub max_guesses: u32,
     /// Public base URL (no trailing slash).
     pub public_url: String,
+    /// The links messages, edited through it ([`links`]).
+    pub links: Links,
+}
+
+/// Who edits the links messages: in order, and not to the text one shows already.
+pub type Links = Live<Given, MemoryStore>;
+
+/// [`Links`] for the bot's `client`.
+pub fn links(client: Client) -> Links {
+    Live::given("links", client)
 }
 
 // ── Server entry point ────────────────────────────────────────────────────────
@@ -252,12 +262,16 @@ pub async fn update_links_message(ws: &WebState, round_id: i64, guess_num: u32) 
         .collect::<Vec<_>>()
         .join("  ·  ");
 
-    let Some(room) = ws.client.get_room(&ws.room_id) else {
-        return;
-    };
-    let edit = crate::outgoing::markup(&line).edit(&session.links_event_id, Notify::Everyone);
-    if let Err(e) = send::post(&room, &edit, &SendKey::fresh()).await {
-        warn!("Failed to update links message: {e}");
+    let view = View::new(crate::outgoing::markup(&line)).notify(Notify::Everyone);
+    let views = vec![(ws.room_id.clone(), session.links_event_id.clone(), view)];
+    match ws
+        .links
+        .edit_to(&format!("links:{round_id}:{guess_num}"), views)
+        .await
+    {
+        Ok(edited) if edited.iter().all(|(_, e)| *e == Edited::Out) => {}
+        Ok(edited) => warn!("Failed to update links message: {edited:?}"),
+        Err(e) => warn!("Failed to update links message: {e:#}"),
     }
 }
 

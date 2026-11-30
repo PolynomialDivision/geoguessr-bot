@@ -799,10 +799,10 @@ fn web_state(geo: &Geo) -> web::WebState {
         active_game: Arc::clone(&geo.ctx.active_game),
         state: Arc::clone(&geo.ctx.state),
         state_path: geo.ctx.state_path.clone(),
-        client: geo.bot.client.clone(),
         room_id: room(GAME).to_owned(),
         max_guesses: 0,
         public_url: "https://geo.example.org".to_owned(),
+        links: web::links(geo.bot.client.clone()),
     }
 }
 
@@ -876,4 +876,17 @@ async fn the_links_of_an_open_guess_from_before_an_update_are_edited_as_the_gues
         .unwrap()
         .contains(r#"<a href="https://geo.example.org/g/tok-bob">🗺️ bob</a>"#));
     assert_eq!(sent[0].content["m.mentions"], serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn a_guess_on_the_map_again_that_changes_no_link_edits_nothing() {
+    let mut geo = geo_bot().await;
+    open_guess_with_links(&mut geo).await;
+    let ws = web_state(&geo);
+    guessed_on_the_map(&geo, ALICE).await;
+    web::update_links_message(&ws, 1, 1).await;
+    // Alice moves her pin (more than one guess allowed): the links stay as they are
+    guessed_on_the_map(&geo, ALICE).await;
+    web::update_links_message(&ws, 1, 1).await;
+    assert_eq!(edits(&geo).await.len(), 1);
 }

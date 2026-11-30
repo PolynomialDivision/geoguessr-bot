@@ -260,10 +260,10 @@ async fn main() -> Result<()> {
             active_game: Arc::clone(&ctx.active_game),
             state: Arc::clone(&ctx.state),
             state_path: ctx.state_path.clone(),
-            client: client.clone(),
             room_id: room_id.clone(),
             max_guesses: config.schedule.max_guesses_per_player,
             public_url: web_cfg.public_url.clone(),
+            links: web::links(client.clone()),
         };
         let bind_addr = web_cfg.bind_addr.clone();
         supervise("web server", web::run(bind_addr, web_state));
