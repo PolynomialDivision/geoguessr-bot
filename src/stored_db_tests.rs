@@ -491,8 +491,17 @@ async fn a_database_no_image_brought_up_to_date_is_refused_as_it_was_until_the_i
         assert_eq!(schema(&path), before, "renamed: {renamed}");
         assert!(applied_migrations(&path).is_empty());
 
-        // the image before brings it up to date, then this one opens it
+        // the image before brings it up to date (as it left such databases), then this one
+        // opens it
         opened_by_the_image_before(&path);
+        let brought_up = dir.path().join(format!("brought-up-{renamed}.db"));
+        let created = if renamed {
+            Created::BeforeMissed
+        } else {
+            Created::BeforeTheRename
+        };
+        left_by_the_image_before(&brought_up, created);
+        assert_eq!(schema(&path), schema(&brought_up), "renamed: {renamed}");
         let db = db::open(&path).await.unwrap();
         assert_eq!(db.round_count().await.unwrap(), 0);
     }
