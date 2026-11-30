@@ -408,3 +408,221 @@ async fn two_guesses_just_before_the_end_count_though_one_place_takes_longer_tha
         ]
     );
 }
+
+/// What each spelling of a command gets (first line and relation of each message the bot
+/// sends), from a resident and an admin in the game room and from the admin in their direct
+/// chat, through the pipeline. Commands that would start a game or fetch places are asked only
+/// by the resident (refused).
+#[tokio::test]
+async fn every_command_and_its_misspellings_get_the_same_answer() {
+    let geo = geo_bot().await;
+    let everyone: &[&str] = &[
+        "!scores",
+        "!SCORES",
+        "!Leaderboard",
+        "!scores extra words",
+        "  !scores  ",
+        "!scores\tnow",
+        "!scores90",
+        "!leaderboard90",
+        "!scoresmonth",
+        "!leaderboardmonth",
+        "!MonthlyScores",
+        "!mystats",
+        "!countries",
+        "!gameinfo",
+        "!fastest",
+        "!help",
+        "!HELP me",
+        "!resetstats",
+        "!resetstats Confirm",
+        "!schedulegeo",
+        "!schedulegeo bogus",
+        "!cancelgeo",
+        "!cancelgeo 12:00",
+        "!cancelgeo \"12:00\"",
+        "!setschedule",
+        "!setschedule bogus",
+        "!lang",
+        "!LANG",
+        "!lang xx",
+        "!lang xx yy",
+        "!guess",
+        "!guess ",
+        "!guess paris",
+        "!GUESS paris",
+        "!guess\tparis",
+        "!guessparis",
+        "> <@a:x> q\n\n!scores",
+        "> <@a:x> q\n\n!guess paris",
+        "!unknown",
+        "!",
+        "scores",
+        "!scoresx",
+    ];
+    let residents_only: &[&str] = &["!startgeo", "!GeoGuessr", "!prefetch"];
+    let mut got = Vec::new();
+    let mut n = 0;
+    let askers = [
+        ("resident", GAME, ALICE),
+        ("admin", GAME, ADMIN),
+        ("console", ADMIN_DM, ADMIN),
+    ];
+    for (body, askers) in everyone
+        .iter()
+        .map(|body| (body, &askers[..]))
+        .chain(residents_only.iter().map(|body| (body, &askers[..1])))
+    {
+        for (who, room_id, sender) in askers {
+            n += 1;
+            let before = geo.server.sent().await.len();
+            geo.deliver(
+                room_id,
+                vec![from(room_id, sender)
+                    .text_msg(*body)
+                    .event_id(OwnedEventId::try_from(format!("$c{n}")).unwrap())
+                    .into_raw_sync()],
+            )
+            .await;
+            let sent = geo.server.sent().await;
+            let answer = sent[before..]
+                .iter()
+                .map(|s| format!("{} ({})", s.first_line(), s.rel_type().unwrap_or("-")))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            got.push(format!("{who} {body:?} => {answer}"));
+        }
+    }
+    let want: &[&str] = &[
+        r##"resident "!scores" => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"admin "!scores" => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"console "!scores" => 🤷 No scores yet. No games have been played. (-)"##,
+        r##"resident "!SCORES" => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"admin "!SCORES" => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"console "!SCORES" => 🤷 No scores yet. No games have been played. (-)"##,
+        r##"resident "!Leaderboard" => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"admin "!Leaderboard" => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"console "!Leaderboard" => 🤷 No scores yet. No games have been played. (-)"##,
+        r##"resident "!scores extra words" => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"admin "!scores extra words" => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"console "!scores extra words" => 🤷 No scores yet. No games have been played. (-)"##,
+        r##"resident "  !scores  " => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"admin "  !scores  " => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"console "  !scores  " => 🤷 No scores yet. No games have been played. (-)"##,
+        r##"resident "!scores\tnow" => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"admin "!scores\tnow" => 🤷 No scores yet. No games have been played. (m.thread)"##,
+        r##"console "!scores\tnow" => 🤷 No scores yet. No games have been played. (-)"##,
+        r##"resident "!scores90" => 🤷 No scores in the last 90 days. (m.thread)"##,
+        r##"admin "!scores90" => 🤷 No scores in the last 90 days. (m.thread)"##,
+        r##"console "!scores90" => 🤷 No scores in the last 90 days. (-)"##,
+        r##"resident "!leaderboard90" => 🤷 No scores in the last 90 days. (m.thread)"##,
+        r##"admin "!leaderboard90" => 🤷 No scores in the last 90 days. (m.thread)"##,
+        r##"console "!leaderboard90" => 🤷 No scores in the last 90 days. (-)"##,
+        r##"resident "!scoresmonth" => 🤷 No scores yet this month. (m.thread)"##,
+        r##"admin "!scoresmonth" => 🤷 No scores yet this month. (m.thread)"##,
+        r##"console "!scoresmonth" => 🤷 No scores yet this month. (-)"##,
+        r##"resident "!leaderboardmonth" => 🤷 No scores yet this month. (m.thread)"##,
+        r##"admin "!leaderboardmonth" => 🤷 No scores yet this month. (m.thread)"##,
+        r##"console "!leaderboardmonth" => 🤷 No scores yet this month. (-)"##,
+        r##"resident "!MonthlyScores" => 🤷 No scores yet this month. (m.thread)"##,
+        r##"admin "!MonthlyScores" => 🤷 No scores yet this month. (m.thread)"##,
+        r##"console "!MonthlyScores" => 🤷 No scores yet this month. (-)"##,
+        r##"resident "!mystats" => 🤷 No rounds played yet. (m.thread)"##,
+        r##"admin "!mystats" => 🤷 No rounds played yet. (m.thread)"##,
+        r##"console "!mystats" => 🤷 No rounds played yet. (-)"##,
+        r##"resident "!countries" => 🤷 No guesses yet. (m.thread)"##,
+        r##"admin "!countries" => 🤷 No guesses yet. (m.thread)"##,
+        r##"console "!countries" => 🤷 No guesses yet. (-)"##,
+        r##"resident "!gameinfo" => 🌍 GeoGuessr (m.thread)"##,
+        r##"admin "!gameinfo" => 🌍 GeoGuessr (m.thread)"##,
+        r##"console "!gameinfo" => 🌍 GeoGuessr (-)"##,
+        r##"resident "!fastest" => ⏳ Not enough data yet. (m.thread)"##,
+        r##"admin "!fastest" => ⏳ Not enough data yet. (m.thread)"##,
+        r##"console "!fastest" => ⏳ Not enough data yet. (-)"##,
+        r##"resident "!help" => 🌍 GeoGuessr (m.thread)"##,
+        r##"admin "!help" => 🌍 GeoGuessr (m.thread)"##,
+        r##"console "!help" => 🌍 GeoGuessr (-)"##,
+        r##"resident "!HELP me" => 🌍 GeoGuessr (m.thread)"##,
+        r##"admin "!HELP me" => 🌍 GeoGuessr (m.thread)"##,
+        r##"console "!HELP me" => 🌍 GeoGuessr (-)"##,
+        r##"resident "!resetstats" => ❌ This command requires admin privileges. (m.thread)"##,
+        r##"admin "!resetstats" => ⚠️ This deletes ALL game history. (m.thread)"##,
+        r##"console "!resetstats" => ⚠️ This deletes ALL game history. (-)"##,
+        r##"resident "!resetstats Confirm" => ❌ This command requires admin privileges. (m.thread)"##,
+        r##"admin "!resetstats Confirm" => ⚠️ This deletes ALL game history. (m.thread)"##,
+        r##"console "!resetstats Confirm" => ⚠️ This deletes ALL game history. (-)"##,
+        r##"resident "!schedulegeo" => ❌ This command requires admin privileges. (m.thread)"##,
+        r##"admin "!schedulegeo" => No one-time games scheduled. (m.thread)"##,
+        r##"console "!schedulegeo" => No one-time games scheduled. (-)"##,
+        r##"resident "!schedulegeo bogus" => ❌ This command requires admin privileges. (m.thread)"##,
+        r##"admin "!schedulegeo bogus" => ❌ Invalid time "bogus" · use HH:MM (e.g. 15:00) (m.thread)"##,
+        r##"console "!schedulegeo bogus" => ❌ Invalid time "bogus" · use HH:MM (e.g. 15:00) (-)"##,
+        r##"resident "!cancelgeo" => ❌ This command requires admin privileges. (m.thread)"##,
+        r##"admin "!cancelgeo" => ⚠️ No active round to cancel. (m.thread)"##,
+        r##"console "!cancelgeo" => ⚠️ No active round to cancel. (-)"##,
+        r##"resident "!cancelgeo 12:00" => ❌ This command requires admin privileges. (m.thread)"##,
+        r##"admin "!cancelgeo 12:00" => ⚠️ No scheduled game found for 12:00. (m.thread)"##,
+        r##"console "!cancelgeo 12:00" => ⚠️ No scheduled game found for 12:00. (-)"##,
+        r##"resident "!cancelgeo \"12:00\"" => ❌ This command requires admin privileges. (m.thread)"##,
+        r##"admin "!cancelgeo \"12:00\"" => ⚠️ No scheduled game found for 12:00. (m.thread)"##,
+        r##"console "!cancelgeo \"12:00\"" => ⚠️ No scheduled game found for 12:00. (-)"##,
+        r##"resident "!setschedule" => ❌ This command requires admin privileges. (m.thread)"##,
+        r##"admin "!setschedule" => 📅 Schedule overrides (m.thread)"##,
+        r##"console "!setschedule" => 📅 Schedule overrides (-)"##,
+        r##"resident "!setschedule bogus" => ❌ This command requires admin privileges. (m.thread)"##,
+        r##"admin "!setschedule bogus" => ❌ Unknown argument "bogus" (m.thread)"##,
+        r##"console "!setschedule bogus" => ❌ Unknown argument "bogus" (-)"##,
+        r##"resident "!lang" => 🌐 Your language: en (English) (m.thread)"##,
+        r##"admin "!lang" => 🌐 Your language: en (English) (m.thread)"##,
+        r##"console "!lang" => 🌐 Your language: en (English) (-)"##,
+        r##"resident "!LANG" => 🌐 Your language: en (English) (m.thread)"##,
+        r##"admin "!LANG" => 🌐 Your language: en (English) (m.thread)"##,
+        r##"console "!LANG" => 🌐 Your language: en (English) (-)"##,
+        r##"resident "!lang xx" => 🤔 Unknown language «xx» (m.thread)"##,
+        r##"admin "!lang xx" => 🤔 Unknown language «xx» (m.thread)"##,
+        r##"console "!lang xx" => 🤔 Unknown language «xx» (-)"##,
+        r##"resident "!lang xx yy" => 🤔 Unknown language «xx» (m.thread)"##,
+        r##"admin "!lang xx yy" => 🤔 Unknown language «xx» (m.thread)"##,
+        r##"console "!lang xx yy" => 🤔 Unknown language «xx» (-)"##,
+        r##"resident "!guess" => "##,
+        r##"admin "!guess" => "##,
+        r##"console "!guess" => "##,
+        r##"resident "!guess " => "##,
+        r##"admin "!guess " => "##,
+        r##"console "!guess " => "##,
+        r##"resident "!guess paris" => ⏳ alice, no guess is open right now. (-)"##,
+        r##"admin "!guess paris" => ⏳ admin, no guess is open right now. (-)"##,
+        r##"console "!guess paris" => "##,
+        r##"resident "!GUESS paris" => ⏳ alice, no guess is open right now. (-)"##,
+        r##"admin "!GUESS paris" => ⏳ admin, no guess is open right now. (-)"##,
+        r##"console "!GUESS paris" => "##,
+        r##"resident "!guess\tparis" => "##,
+        r##"admin "!guess\tparis" => "##,
+        r##"console "!guess\tparis" => "##,
+        r##"resident "!guessparis" => "##,
+        r##"admin "!guessparis" => "##,
+        r##"console "!guessparis" => "##,
+        r##"resident "> <@a:x> q\n\n!scores" => "##,
+        r##"admin "> <@a:x> q\n\n!scores" => "##,
+        r##"console "> <@a:x> q\n\n!scores" => "##,
+        r##"resident "> <@a:x> q\n\n!guess paris" => "##,
+        r##"admin "> <@a:x> q\n\n!guess paris" => "##,
+        r##"console "> <@a:x> q\n\n!guess paris" => "##,
+        r##"resident "!unknown" => "##,
+        r##"admin "!unknown" => "##,
+        r##"console "!unknown" => "##,
+        r##"resident "!" => "##,
+        r##"admin "!" => "##,
+        r##"console "!" => "##,
+        r##"resident "scores" => "##,
+        r##"admin "scores" => "##,
+        r##"console "scores" => "##,
+        r##"resident "!scoresx" => "##,
+        r##"admin "!scoresx" => "##,
+        r##"console "!scoresx" => "##,
+        r##"resident "!startgeo" => ❌ This command requires admin privileges. (m.thread)"##,
+        r##"resident "!GeoGuessr" => ❌ This command requires admin privileges. (m.thread)"##,
+        r##"resident "!prefetch" => ❌ This command requires admin privileges. (m.thread)"##,
+    ];
+    assert_eq!(got, want);
+}
