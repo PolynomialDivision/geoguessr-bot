@@ -17,6 +17,7 @@ use mxbot_common::{
         ruma::{OwnedEventId, OwnedRoomId, OwnedUserId},
         Client,
     },
+    schedule,
     send::{self, SendKey},
     supervise::{supervise, supervise_ticking},
     Bot,
@@ -349,12 +350,15 @@ async fn main() -> Result<()> {
 /// Fill the image cache now and keep it topped up: a restart or a failed fetch is retried
 /// within the hour, not at the next round's start.
 pub(crate) async fn refill_loop(ctx: BotContext) {
-    let mut every = tokio::time::interval(game::REFILL_EVERY);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        every.tick().await; // the first tick is immediate
-        game::refill_cache(&ctx).await;
-    }
+    schedule::Every::new("image refill", game::REFILL_EVERY)
+        .run(None, move || {
+            let ctx = ctx.clone();
+            async move {
+                game::refill_cache(&ctx).await;
+                schedule::Outcome::Done
+            }
+        })
+        .await
 }
 
 /// What the bot receives (the admin console runs in the pipeline): commands and `!guess` in
