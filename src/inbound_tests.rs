@@ -789,3 +789,91 @@ async fn a_guess_is_taken_while_a_countdown_edit_is_on_its_way_and_ends_the_coun
         ]
     );
 }
+
+// ── The links message ──────────────────────────────────────────────────────────
+
+/// The web server's state over `geo`'s bot (links at `https://geo.example.org`).
+fn web_state(geo: &Geo) -> web::WebState {
+    web::WebState {
+        store: Arc::clone(&geo.ctx.web_tokens),
+        active_game: Arc::clone(&geo.ctx.active_game),
+        state: Arc::clone(&geo.ctx.state),
+        state_path: geo.ctx.state_path.clone(),
+        client: geo.bot.client.clone(),
+        room_id: room(GAME).to_owned(),
+        max_guesses: 0,
+        public_url: "https://geo.example.org".to_owned(),
+    }
+}
+
+/// `geo` with the open guess 1 of round 1 as the state file of the running image has it:
+/// Alice's and Bob's map links posted as `$links-before`, nobody has guessed yet.
+async fn open_guess_with_links(geo: &mut Geo) {
+    geo.ctx.web_public_url = Some(Arc::new("https://geo.example.org".to_owned()));
+    let open: state::OpenGuess = serde_json::from_value(serde_json::json!({
+        "guess_id": 7,
+        "prompt_event_id": "$prompt-before",
+        "opened_at": "2026-11-30T12:00:00Z",
+        "web_tokens": {ALICE: "tok-alice", BOB: "tok-bob"},
+        "links_event_id": "$links-before",
+        "guesses": {},
+    }))
+    .unwrap();
+    let participants = [UserId::parse(ALICE).unwrap(), UserId::parse(BOB).unwrap()];
+    assert!(game::restore_web_links(&geo.ctx, 1, 1, &open, &participants).await);
+    *geo.ctx.active_game.lock().await = Some(game::ActiveGame::free_guess(
+        event_id!("$prompt-before").to_owned(),
+        std::collections::HashMap::new(),
+        48.13,
+        11.58,
+    ));
+}
+
+/// `who` guessed on the map.
+async fn guessed_on_the_map(geo: &Geo, who: &str) {
+    let mut ag = geo.ctx.active_game.lock().await;
+    assert!(ag.as_mut().unwrap().record_free_guess(
+        who.to_owned(),
+        game::FreeGuess {
+            text: "48.1000,11.5000".to_owned(),
+            lat: 48.1,
+            lon: 11.5,
+            submitted_at: chrono::Utc::now(),
+        },
+        0,
+    ));
+}
+
+#[tokio::test]
+async fn the_links_of_an_open_guess_from_before_an_update_are_edited_as_the_guesses_come_in() {
+    let mut geo = geo_bot().await;
+    open_guess_with_links(&mut geo).await;
+    let ws = web_state(&geo);
+    guessed_on_the_map(&geo, ALICE).await;
+    web::update_links_message(&ws, 1, 1).await;
+    guessed_on_the_map(&geo, BOB).await;
+    web::update_links_message(&ws, 1, 1).await;
+    let sent = geo.server.sent().await;
+    assert_eq!(sent.len(), 2, "two edits, nothing posted");
+    assert_eq!(
+        edits(&geo).await,
+        [
+            (
+                "$links-before".to_owned(),
+                "✅ alice  ·  🗺️ bob".to_owned(),
+                serde_json::json!({})
+            ),
+            (
+                "$links-before".to_owned(),
+                "✅ alice  ·  ✅ bob".to_owned(),
+                serde_json::json!({})
+            ),
+        ]
+    );
+    // Bob's link while he had not guessed
+    assert!(sent[0].content["m.new_content"]["formatted_body"]
+        .as_str()
+        .unwrap()
+        .contains(r#"<a href="https://geo.example.org/g/tok-bob">🗺️ bob</a>"#));
+    assert_eq!(sent[0].content["m.mentions"], serde_json::json!({}));
+}

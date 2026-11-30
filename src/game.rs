@@ -1051,7 +1051,7 @@ async fn resume_free_guess(
 /// Puts the personal map links of the open guess back into the token store, so the
 /// links posted before the restart keep working. False when there are none (no web
 /// server, or the guess had no roster).
-async fn restore_web_links(
+pub(crate) async fn restore_web_links(
     ctx: &BotContext,
     round_id: i64,
     guess_num: u32,
