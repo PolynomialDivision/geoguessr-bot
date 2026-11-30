@@ -284,19 +284,7 @@ async fn main() -> Result<()> {
     bot.initial_sync().await;
     info!("Initial sync complete");
 
-    // Fill the image cache now and keep it topped up: a restart or a failed
-    // fetch is retried within the hour, not at the next round's start.
-    {
-        let ctx2 = ctx.clone();
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(game::REFILL_EVERY);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                every.tick().await; // the first tick is immediate
-                game::refill_cache(&ctx2).await;
-            }
-        });
-    }
+    tokio::spawn(refill_loop(ctx.clone()));
 
     // Resume a pending join phase that was interrupted by a restart.
     {
@@ -356,6 +344,17 @@ async fn main() -> Result<()> {
     });
 
     bot.run().await
+}
+
+/// Fill the image cache now and keep it topped up: a restart or a failed fetch is retried
+/// within the hour, not at the next round's start.
+pub(crate) async fn refill_loop(ctx: BotContext) {
+    let mut every = tokio::time::interval(game::REFILL_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await; // the first tick is immediate
+        game::refill_cache(&ctx).await;
+    }
 }
 
 /// What the bot receives (the admin console runs in the pipeline): commands and `!guess` in

@@ -892,3 +892,53 @@ async fn a_guess_on_the_map_again_that_changes_no_link_edits_nothing() {
     web::update_links_message(&ws, 1, 1).await;
     assert_eq!(edits(&geo).await.len(), 1);
 }
+
+/// The image cache is topped up at the start (a Mapillary image without a confirmed position
+/// goes), then an hour on, not before.
+#[tokio::test]
+async fn the_image_cache_is_topped_up_at_the_start_and_then_every_hour() {
+    let geo = geo_bot().await;
+    let image = |source: &str| -> crate::sources::GeoImage {
+        serde_json::from_value(serde_json::json!({
+            "country": "Iceland", "region": "Europe", "city": null,
+            "image_url": "/nowhere.jpg", "source": source, "attribution": null,
+            "lat": null, "lon": null,
+            "extra_image_urls": ["/a.jpg", "/b.jpg", "/c.jpg", "/d.jpg", "/e.jpg", "/f.jpg"],
+        }))
+        .unwrap()
+    };
+    let unconfirmed = |ctx: &BotContext| {
+        let ctx = ctx.clone();
+        async move {
+            ctx.state
+                .lock()
+                .await
+                .cached_guesses
+                .iter()
+                .filter(|img| img.source == "mapillary")
+                .count()
+        }
+    };
+    {
+        let mut st = geo.ctx.state.lock().await;
+        st.cached_guesses = (0..50).map(|_| image("local")).collect();
+        st.cached_guesses.push_back(image("mapillary"));
+    }
+    let task = tokio::spawn(crate::refill_loop(geo.ctx.clone()));
+    for _ in 0..100 {
+        if unconfirmed(&geo.ctx).await == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(unconfirmed(&geo.ctx).await, 0, "at the start");
+    geo.ctx
+        .state
+        .lock()
+        .await
+        .cached_guesses
+        .push_back(image("mapillary"));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    task.abort();
+    assert_eq!(unconfirmed(&geo.ctx).await, 1, "not again before an hour");
+}
