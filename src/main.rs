@@ -45,6 +45,8 @@ mod web;
 mod inbound_tests;
 #[cfg(test)]
 mod scheduler_tests;
+#[cfg(test)]
+mod stored_db_tests;
 
 use config::Config;
 use game::ActiveGame;
@@ -209,8 +211,7 @@ async fn main() -> Result<()> {
     let store_path = mxbot_common::config::store_path_from_env();
     tokio::fs::create_dir_all(&store_path).await?;
 
-    let db = db::Db::open(&store_path.join("geo.db")).await?;
-    db.migrate().await?;
+    let db = db::open(&store_path.join("geo.db")).await?;
     let db = Arc::new(db);
 
     let state_path = store_path.join("state.json");

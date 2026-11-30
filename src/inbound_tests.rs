@@ -61,8 +61,7 @@ async fn geo_bot_looking_up_at(nominatim: &str) -> Geo {
         .admin_dm(&bot, room(ADMIN_DM), &UserId::parse(ADMIN).unwrap())
         .await;
     server.accept_sends().await;
-    let db = Arc::new(db::Db::open(&store.join("geo.db")).await.unwrap());
-    db.migrate().await.unwrap();
+    let db = Arc::new(db::open(&store.join("geo.db")).await.unwrap());
     let mut config: Config = toml::from_str(include_str!("../tests/deployed.config.toml")).unwrap();
     config.web = None;
     let zone = mxbot_common::clock::Zone::or_env(config.schedule.timezone).unwrap();

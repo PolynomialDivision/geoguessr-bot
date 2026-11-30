@@ -81,6 +81,13 @@ impl Db {
 
 // ── Open + migrate ────────────────────────────────────────────────────────────
 
+/// The bot's database at `path`, opened and brought to the current schema.
+pub async fn open(path: &Path) -> Result<Db> {
+    let db = Db::open(path).await?;
+    db.migrate().await?;
+    Ok(db)
+}
+
 impl Db {
     pub async fn open(path: &Path) -> Result<Self> {
         let path = path.to_owned();
