@@ -57,7 +57,7 @@ inter_guess_secs = 15
 # Set to 0 to disable.  Default: 300 (5 minutes).
 reminder_before_secs = 300
 
-# IANA timezone for scheduling.
+# IANA timezone for scheduling (unset: the TZ environment variable, else Europe/Berlin).
 timezone = "Europe/Berlin"
 
 [schedule.leaderboard]
