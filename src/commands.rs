@@ -2,7 +2,11 @@ use anyhow::Result;
 use chrono::{Datelike as _, TimeZone as _, Timelike as _};
 use chrono_tz::Tz;
 use matrix_sdk::ruma::OwnedUserId;
-use mxbot_common::{format::Text, matrix_sdk};
+use mxbot_common::{
+    command::{Commands, Spec},
+    format::Text,
+    matrix_sdk,
+};
 use tracing::error;
 
 use crate::{
@@ -13,18 +17,48 @@ use crate::{
     BotContext,
 };
 
-/// The answer to a command: the bot's own markup (raw MXIDs in it are pills), with what a
-/// player typed shown as text.
-pub async fn handle(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<Text>> {
-    let cmd = body.split_whitespace().next().unwrap_or("").to_lowercase();
-    match cmd.as_str() {
-        "!lang" => return cmd_lang(ctx, sender, body).await,
-        "!cancelgeo" => return cmd_cancelgeo(ctx, sender, body).await,
-        "!schedulegeo" => return cmd_schedulegeo(ctx, sender, body).await,
-        "!setschedule" => return cmd_setschedule(ctx, sender, body).await,
+/// The commands, flat (`!scores`, `!startgeo` …), ASCII letters in any case; a reply's quoted
+/// fallback at the top makes a message no command. The help is written by hand
+/// ([`help_text`]); the table reads and says who may run what.
+pub const COMMANDS: Commands = Commands::flat(&[
+    Spec::new("startgeo", "", "")
+        .aliases(&["geoguessr"])
+        .admin(),
+    Spec::new("prefetch", "", "").admin(),
+    Spec::new("resetstats", "", "").admin(),
+    Spec::new("cancelgeo", "", "").admin(),
+    Spec::new("schedulegeo", "", "").admin(),
+    Spec::new("setschedule", "", "").admin(),
+    Spec::new("scores", "", "").aliases(&["leaderboard"]),
+    Spec::new("scores90", "", "").aliases(&["leaderboard90"]),
+    Spec::new("scoresmonth", "", "").aliases(&["leaderboardmonth", "monthlyscores"]),
+    Spec::new("mystats", "", ""),
+    Spec::new("countries", "", ""),
+    Spec::new("gameinfo", "", ""),
+    Spec::new("fastest", "", ""),
+    Spec::new("help", "", ""),
+    Spec::new("lang", "", ""),
+    Spec::new("guess", "", ""),
+])
+.raw_body();
+
+/// The answer to the command named `name` in [`COMMANDS`] (not `!guess`), with the words after
+/// it (`rest`, trimmed): the bot's own markup (raw MXIDs in it are pills), with what a player
+/// typed shown as text.
+pub async fn handle(
+    ctx: &BotContext,
+    sender: &OwnedUserId,
+    name: &str,
+    rest: &str,
+) -> Result<Option<Text>> {
+    match name {
+        "lang" => return cmd_lang(ctx, sender, rest).await,
+        "cancelgeo" => return cmd_cancelgeo(ctx, rest).await,
+        "schedulegeo" => return cmd_schedulegeo(ctx, rest).await,
+        "setschedule" => return cmd_setschedule(ctx, rest).await,
         _ => {}
     }
-    Ok(bot_reply(ctx, sender, body, &cmd).await?.map(bot_text))
+    Ok(bot_reply(ctx, sender, name, rest).await?.map(bot_text))
 }
 
 /// A reply of the bot's words and values it formed (counts, times, raw MXIDs, its own lists).
@@ -42,37 +76,28 @@ fn echoed(before: &'static str, typed: &str, after: &'static str) -> Text {
 async fn bot_reply(
     ctx: &BotContext,
     sender: &OwnedUserId,
-    body: &str,
-    cmd: &str,
+    name: &str,
+    rest: &str,
 ) -> Result<Option<String>> {
-    match cmd {
-        "!startgeo" | "!geoguessr" => cmd_startgeo(ctx, sender).await,
-        "!prefetch" => cmd_prefetch(ctx, sender).await,
-        "!resetstats" => cmd_resetstats(ctx, sender, body).await,
-        "!scores" | "!leaderboard" => cmd_scores(ctx).await,
-        "!scores90" | "!leaderboard90" => cmd_scores_rolling(ctx).await,
-        "!scoresmonth" | "!leaderboardmonth" | "!monthlyscores" => cmd_scores_month(ctx).await,
-        "!mystats" => cmd_mystats(ctx, sender).await,
-        "!countries" => cmd_countries(ctx).await,
-        "!gameinfo" => cmd_gameinfo(ctx).await,
-        "!fastest" => cmd_fastest(ctx).await,
-        "!help" => Ok(Some(help_text())),
+    match name {
+        "startgeo" => cmd_startgeo(ctx).await,
+        "prefetch" => cmd_prefetch(ctx).await,
+        "resetstats" => cmd_resetstats(ctx, rest).await,
+        "scores" => cmd_scores(ctx).await,
+        "scores90" => cmd_scores_rolling(ctx).await,
+        "scoresmonth" => cmd_scores_month(ctx).await,
+        "mystats" => cmd_mystats(ctx, sender).await,
+        "countries" => cmd_countries(ctx).await,
+        "gameinfo" => cmd_gameinfo(ctx).await,
+        "fastest" => cmd_fastest(ctx).await,
+        "help" => Ok(Some(help_text())),
         _ => Ok(None),
     }
 }
 
-fn require_admin(ctx: &BotContext, sender: &OwnedUserId) -> Result<()> {
-    Ok(mxbot_common::admin::require_admin(
-        &ctx.admin_users,
-        sender,
-    )?)
-}
-
 // ── !startgeo ─────────────────────────────────────────────────────────────────
 
-async fn cmd_startgeo(ctx: &BotContext, sender: &OwnedUserId) -> Result<Option<String>> {
-    require_admin(ctx, sender)?;
-
+async fn cmd_startgeo(ctx: &BotContext) -> Result<Option<String>> {
     {
         let ag = ctx.active_game.lock().await;
         if ag.is_some() {
@@ -98,15 +123,8 @@ async fn cmd_startgeo(ctx: &BotContext, sender: &OwnedUserId) -> Result<Option<S
 
 // ── !cancelgeo ────────────────────────────────────────────────────────────────
 
-async fn cmd_cancelgeo(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<Text>> {
-    require_admin(ctx, sender)?;
-
-    let time_arg = body
-        .split_once(char::is_whitespace)
-        .map(|x| x.1)
-        .unwrap_or("")
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'');
+async fn cmd_cancelgeo(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
+    let time_arg = rest.trim_matches(|c| c == '"' || c == '\'');
 
     // !cancelgeo HH:MM: cancel a pending one-time game.
     if !time_arg.is_empty() {
@@ -192,14 +210,8 @@ async fn cmd_cancelgeo(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Re
 // Schedules for today if the game time is still in the future; tomorrow otherwise.
 // If the join window has already started but the game hasn't, the window is trimmed.
 
-async fn cmd_schedulegeo(
-    ctx: &BotContext,
-    sender: &OwnedUserId,
-    body: &str,
-) -> Result<Option<Text>> {
-    require_admin(ctx, sender)?;
-
-    let args: Vec<&str> = body.split_whitespace().skip(1).collect();
+async fn cmd_schedulegeo(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
+    let args: Vec<&str> = rest.split_whitespace().collect();
 
     // No args → list pending.
     if args.is_empty() {
@@ -398,9 +410,7 @@ async fn cmd_schedulegeo(
 
 // ── !prefetch ─────────────────────────────────────────────────────────────────
 
-async fn cmd_prefetch(ctx: &BotContext, sender: &OwnedUserId) -> Result<Option<String>> {
-    require_admin(ctx, sender)?;
-
+async fn cmd_prefetch(ctx: &BotContext) -> Result<Option<String>> {
     let before = ctx.state.lock().await.cached_guesses.len();
     game::prefetch_if_needed(ctx, before + 5).await;
     let after = ctx.state.lock().await.cached_guesses.len();
@@ -416,14 +426,8 @@ async fn cmd_prefetch(ctx: &BotContext, sender: &OwnedUserId) -> Result<Option<S
 //   !setschedule timeout=N: override answer timeout (seconds)
 //   !setschedule reset: clear all runtime overrides
 
-async fn cmd_setschedule(
-    ctx: &BotContext,
-    sender: &OwnedUserId,
-    body: &str,
-) -> Result<Option<Text>> {
-    require_admin(ctx, sender)?;
-
-    let args: Vec<&str> = body.split_whitespace().skip(1).collect();
+async fn cmd_setschedule(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
+    let args: Vec<&str> = rest.split_whitespace().collect();
 
     if args.is_empty() {
         let ov = ctx.state.lock().await.schedule_overrides.clone();
@@ -540,14 +544,8 @@ async fn cmd_setschedule(
 
 // ── !resetstats ───────────────────────────────────────────────────────────────
 
-async fn cmd_resetstats(
-    ctx: &BotContext,
-    sender: &OwnedUserId,
-    body: &str,
-) -> Result<Option<String>> {
-    require_admin(ctx, sender)?;
-
-    let confirmed = body.split_whitespace().nth(1).unwrap_or("") == "confirm";
+async fn cmd_resetstats(ctx: &BotContext, rest: &str) -> Result<Option<String>> {
+    let confirmed = rest.split_whitespace().next().unwrap_or("") == "confirm";
     if !confirmed {
         return Ok(Some(
             "⚠️ This deletes ALL game history.\nConfirm: !resetstats confirm".to_owned(),
@@ -972,8 +970,8 @@ async fn cmd_gameinfo(ctx: &BotContext) -> Result<Option<String>> {
 
 // ── !lang ─────────────────────────────────────────────────────────────────────
 
-async fn cmd_lang(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<Text>> {
-    let arg = body.split_whitespace().nth(1).unwrap_or("").trim();
+async fn cmd_lang(ctx: &BotContext, sender: &OwnedUserId, rest: &str) -> Result<Option<Text>> {
+    let arg = rest.split_whitespace().next().unwrap_or("");
 
     if arg.is_empty() {
         let current = ctx

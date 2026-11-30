@@ -596,8 +596,9 @@ async fn every_command_and_its_misspellings_get_the_same_answer() {
         r##"resident "!GUESS paris" => ⏳ alice, no guess is open right now. (-)"##,
         r##"admin "!GUESS paris" => ⏳ admin, no guess is open right now. (-)"##,
         r##"console "!GUESS paris" => "##,
-        r##"resident "!guess\tparis" => "##,
-        r##"admin "!guess\tparis" => "##,
+        // any whitespace after `!guess` makes it a guess (it was no command)
+        r##"resident "!guess\tparis" => ⏳ alice, no guess is open right now. (-)"##,
+        r##"admin "!guess\tparis" => ⏳ admin, no guess is open right now. (-)"##,
         r##"console "!guess\tparis" => "##,
         r##"resident "!guessparis" => "##,
         r##"admin "!guessparis" => "##,

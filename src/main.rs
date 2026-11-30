@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::Result;
 use mxbot_common::{
-    dispatch::{Event, InboundBuilder, Lanes, Reaction, Rooms, Said},
+    dispatch::{Call, Command, Event, InboundBuilder, Lanes, Reaction, Rooms},
     format::Text,
     matrix_sdk::{
         ruma::{OwnedEventId, OwnedRoomId, OwnedUserId},
@@ -137,12 +137,14 @@ impl BotContext {
 }
 
 /// Run one `!command`; `None` when there is nothing to say.
-async fn command_reply(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Option<Text> {
-    match commands::handle(ctx, sender, body).await {
+async fn command_reply(
+    ctx: &BotContext,
+    sender: &OwnedUserId,
+    name: &str,
+    rest: &str,
+) -> Option<Text> {
+    match commands::handle(ctx, sender, name, rest).await {
         Ok(reply) => reply,
-        Err(e) if e.is::<mxbot_common::admin::NotAdmin>() => Some(commands::bot_text(
-            "❌ This command requires admin privileges.".to_owned(),
-        )),
         Err(e) => {
             error!("Command error: {e}");
             None
@@ -350,16 +352,17 @@ async fn main() -> Result<()> {
 /// What the bot receives (the admin console runs in the pipeline): commands and `!guess` in
 /// the game room, an admin's commands in their direct chat, and flags on the join message.
 fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
-    let (messages, reactions) = (ctx.clone(), ctx.clone());
+    let (on_commands, reactions) = (ctx.clone(), ctx.clone());
     bot.inbound()
         .rooms(Rooms::only([ctx.room_id.clone()]))
         // a player's events in order; players do not wait for each other's place lookups
         .lanes(Lanes::by(|event| {
             format!("{} {}", event.room.room_id(), event.sender)
         }))
-        .on_message(move |event: Event, said: Said| {
-            let ctx = messages.clone();
-            async move { on_message(&ctx, &event, &said).await }
+        .commands(commands::COMMANDS)
+        .on_command(move |event: Event, command: Command| {
+            let ctx = on_commands.clone();
+            async move { on_command(&ctx, &event, &command).await }
         })
         .on_reaction(move |event: Event, reaction: Reaction| {
             let ctx = reactions.clone();
@@ -367,41 +370,36 @@ fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
         })
 }
 
-async fn on_message(ctx: &BotContext, event: &Event, said: &Said) {
-    if !said.is_text() {
+/// A command of [`commands::COMMANDS`]: a free guess (`!guess <place>`, in the game room), or
+/// a reply in the command's thread; an admin's in their direct chat privately.
+async fn on_command(ctx: &BotContext, event: &Event, command: &Command) {
+    let reply = match &command.call {
+        Call::Refused(_) => Some(commands::bot_text(
+            "❌ This command requires admin privileges.".to_owned(),
+        )),
+        Call::Unknown(_) => return,
+        Call::Run { spec, rest, .. } if spec.name == "guess" => {
+            // Free-guess answer: !guess <location> (fallback for main room)
+            if !event.console && !rest.is_empty() {
+                free_guess(ctx, event, rest.clone()).await;
+            }
+            return;
+        }
+        Call::Run { spec, rest, .. } => command_reply(ctx, &event.sender, spec.name, rest).await,
+    };
+    let Some(reply) = reply else {
         return;
-    }
-    let body = said.raw_body().trim();
-    if !body.starts_with('!') {
-        return;
-    }
+    };
     if event.console {
         // Admin commands sent privately are answered privately.
-        if let Some(reply) = command_reply(ctx, &event.sender, body).await {
-            send::post(
-                &event.room,
-                &mxbot_common::format::Message::text(reply),
-                &SendKey::fresh(),
-            )
-            .await
-            .ok();
-        }
-        return;
-    }
-
-    // Free-guess answer: !guess <location>  (fallback for main room)
-    if body.to_lowercase().starts_with("!guess ") {
-        let query = body["!guess ".len()..].trim().to_owned();
-        if !query.is_empty() {
-            free_guess(ctx, event, query).await;
-        }
-        return;
-    }
-
-    if let (Some(reply), Some(ev)) = (
-        command_reply(ctx, &event.sender, body).await,
-        event.message_event(),
-    ) {
+        send::post(
+            &event.room,
+            &mxbot_common::format::Message::text(reply),
+            &SendKey::fresh(),
+        )
+        .await
+        .ok();
+    } else if let Some(ev) = event.message_event() {
         let content = mxbot_common::format::Message::text(reply).answer_in_thread(&ev);
         send::post(&event.room, &content, &SendKey::fresh())
             .await
