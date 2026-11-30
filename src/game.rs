@@ -4,6 +4,7 @@ use mxbot_common::matrix_sdk;
 use mxbot_common::media;
 use mxbot_common::{
     format::{Message, Notify, Text},
+    live::{Live, View},
     pins::{self, PinOutcome, Pins},
     send::{self, SendKey},
 };
@@ -1147,7 +1148,8 @@ const ONE_SECOND: tokio::time::Duration = tokio::time::Duration::from_secs(1);
 
 /// The countdown of guess `of` = (guess, guesses) in the main room: its prompt `q_event_id`
 /// edited with a time bar every twentieth of the answer time (15 s to 15 min), from `secs` =
-/// (total, remaining) down, until every participant has guessed (then "All guesses in!").
+/// (total, remaining) down, until every participant has guessed (then "All guesses in!"),
+/// through [`Live`].
 /// DMs are not updated (avoids spamming participants). Whether every participant has guessed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn count_down(
@@ -1161,6 +1163,19 @@ pub(crate) async fn count_down(
     second: tokio::time::Duration,
 ) -> bool {
     let seconds = |n: u64| second.saturating_mul(u32::try_from(n).unwrap_or(u32::MAX));
+    // each edit tried once (with the send port's retries); a failed one is made good by the next
+    let bar = Live::given("countdown", client.clone());
+    let show = |message: Message| {
+        // an edit as before: it notifies whom the text names (nobody: no MXIDs in it)
+        let view = View::new(message).notify(Notify::Everyone);
+        let views = vec![(ctx.room_id.clone(), q_event_id.clone(), view)];
+        let bar = bar.clone();
+        async move {
+            if let Err(e) = bar.edit_to("countdown", views).await {
+                warn!("Countdown edit failed: {e:#}");
+            }
+        }
+    };
     // Smooth countdown in the main room: edits the prompt message with a time bar.
     // DMs are not updated (avoids spamming participants).
     // Early-exit: after each tick, check if every DM participant has already submitted.
@@ -1190,19 +1205,12 @@ pub(crate) async fn count_down(
                  📍 Where is this?\n💬 Type **!guess** with a city, a country or lat,lon",
             ))
         };
-        if let Some(r) = client.get_room(&ctx.room_id) {
-            // an edit as before: it notifies whom the text names (nobody: no MXIDs in it)
-            let edit = edit_msg.edit(q_event_id, Notify::Everyone);
-            send::post(&r, &edit, &SendKey::fresh()).await.ok();
-        }
+        show(edit_msg).await;
     }
 
     if all_in {
         let final_msg = format!("🌍 Guess {guess_num}/{n_total} · ⚡ All guesses in!");
-        if let Some(r) = client.get_room(&ctx.room_id) {
-            let edit = Message::plain(&final_msg).edit(q_event_id, Notify::Everyone);
-            send::post(&r, &edit, &SendKey::fresh()).await.ok();
-        }
+        show(Message::plain(&final_msg)).await;
     }
     all_in
 }
