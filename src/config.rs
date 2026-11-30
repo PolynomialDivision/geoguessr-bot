@@ -1,5 +1,6 @@
+use mxbot_common::clock::Zone;
 pub use mxbot_common::config::{MatrixConfig, SecurityConfig, TimeOfDay};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -98,13 +99,11 @@ pub struct ScheduleConfig {
     /// Seconds before game_time to post a "starting soon" reminder. 0 = disabled.
     #[serde(default = "default_reminder_before_secs")]
     pub reminder_before_secs: u64,
-    /// IANA timezone (e.g. "Europe/Berlin"). Default: UTC. An unknown
-    /// name is refused at startup.
-    #[serde(
-        default = "default_timezone",
-        deserialize_with = "deserialize_timezone"
-    )]
-    pub timezone: chrono_tz::Tz,
+    /// IANA timezone (e.g. "Europe/Berlin") of the game times. Unset: the fleet's rule
+    /// (`mxbot_common::clock::Zone::or_env`: `TZ`, else Europe/Berlin). An unknown name is
+    /// refused at startup.
+    #[serde(default)]
+    pub timezone: Option<Zone>,
     /// Emoji the bot reacts with on the join-prompt message.
     /// Any other user who reacts with the same emoji opts in to play via DM.
     /// Only used when game_mode = "free_guess" and reminder_before_secs > 0.
@@ -139,18 +138,6 @@ impl ScheduleConfig {
     }
 }
 
-/// An IANA timezone name such as "Europe/Berlin".
-fn deserialize_timezone<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<chrono_tz::Tz, D::Error> {
-    let name = String::deserialize(deserializer)?;
-    name.trim().parse().map_err(|_| {
-        serde::de::Error::custom(format!(
-            "unknown timezone {name:?} (expected an IANA name such as \"Europe/Berlin\")"
-        ))
-    })
-}
-
 fn default_join_emoji() -> String {
     "👍".to_owned()
 }
@@ -165,9 +152,6 @@ fn default_inter_guess_secs() -> u64 {
 }
 fn default_reminder_before_secs() -> u64 {
     300
-}
-fn default_timezone() -> chrono_tz::Tz {
-    chrono_tz::UTC
 }
 fn default_photos_per_location() -> usize {
     1
@@ -275,7 +259,7 @@ mod tests {
         let config: Config = toml::from_str(include_str!("../tests/deployed.config.toml")).unwrap();
         let s = &config.schedule;
         assert_eq!(s.game_times, [TimeOfDay::new(13, 0)]);
-        assert_eq!(s.timezone, chrono_tz::Europe::Berlin);
+        assert_eq!(s.timezone, Some(Zone::DEFAULT));
         assert_eq!(s.answer_timeout_secs, 21600);
         assert_eq!(s.leaderboard.min_images, 20);
         assert_eq!(
@@ -294,7 +278,8 @@ mod tests {
     fn game_times_and_timezone_are_checked_at_load() {
         let s = schedule("game_times = [\"09:00\", \"7:05\"]").unwrap();
         assert_eq!(s.game_times, [TimeOfDay::new(9, 0), TimeOfDay::new(7, 5)]);
-        assert_eq!(s.timezone, chrono_tz::UTC);
+        // Unset: the fleet's rule decides at startup (TZ, else Europe/Berlin).
+        assert_eq!(s.timezone, None);
         for bad in ["24:00", "12:60", "noon", "12", ""] {
             let Err(e) = schedule(&format!("game_times = [\"13:00\", \"{bad}\"]")) else {
                 panic!("{bad} was accepted");
@@ -304,7 +289,7 @@ mod tests {
         let Err(e) = schedule("game_times = []\ntimezone = \"Europe/Berln\"") else {
             panic!("a misspelt timezone was accepted");
         };
-        assert!(e.to_string().contains("unknown timezone"), "{e}");
+        assert!(e.to_string().contains("not an IANA time zone"), "{e}");
     }
 
     #[test]

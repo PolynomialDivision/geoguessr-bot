@@ -5,6 +5,7 @@
 use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::{DateTime, Utc};
+use mxbot_common::schedule::Rounds;
 use serde_json::{json, Value};
 
 use crate::{
@@ -199,4 +200,25 @@ async fn a_one_time_game_due_with_the_daily_one_is_dropped() {
     scheduler.round(utc("2026-12-01T08:01:00Z")).await;
     assert_eq!(started.games(), ["slot 13:00"]);
     assert!(geo.ctx.state.lock().await.scheduled_once.is_empty());
+}
+
+#[tokio::test]
+async fn a_join_time_in_the_spring_gap_goes_out_at_three_once() {
+    // 2027-03-28: 02:00 CET jumps to 03:00 CEST. A game at 05:30 with three hours to join
+    // names 02:30, an hour that does not exist: it goes out at 03:00 CEST (01:00 UTC).
+    let geo = with_state(json!({
+        "last_game_dates": {"13:00": "2027-03-28"},
+        "scheduled_once": [{"game_time": "05:30", "date": "2027-03-28", "reminder_before_secs": 10800}]
+    }))
+    .await;
+    let started = Started::default();
+    let mut scheduler = Scheduler::new(geo.ctx.clone(), started.clone());
+    scheduler.round(utc("2027-03-28T00:59:00Z")).await;
+    assert!(started.games().is_empty());
+    scheduler.round(utc("2027-03-28T01:00:00Z")).await;
+    scheduler.round(utc("2027-03-28T01:01:00Z")).await;
+    assert_eq!(
+        started.games(),
+        ["once reminder=Some(10800) timeout=None guesses=None"]
+    );
 }

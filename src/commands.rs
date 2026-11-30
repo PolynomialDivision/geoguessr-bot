@@ -1,7 +1,7 @@
 use anyhow::Result;
 use chrono::{Datelike as _, TimeZone as _, Timelike as _};
-use chrono_tz::Tz;
 use matrix_sdk::ruma::OwnedUserId;
+use mxbot_common::clock::Tz;
 use mxbot_common::{
     command::{Commands, Spec},
     format::Text,
@@ -308,7 +308,7 @@ async fn cmd_schedulegeo(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
 
     let reminder = reminder_override.unwrap_or(ctx.config.schedule.reminder_before_secs);
 
-    let tz: Tz = ctx.config.schedule.timezone;
+    let tz: Tz = ctx.zone.tz();
     let local_now = chrono::Utc::now().with_timezone(&tz);
 
     let game_secs = (qh * 3600 + qm * 60) as i64;
@@ -724,7 +724,7 @@ pub async fn build_rolling_leaderboard(ctx: &BotContext) -> Option<String> {
 
 /// Start of the current calendar month, in `tz`, as a UTC instant. The SQL
 /// lower bound for "this month's" rounds. Uses the bot's configured
-/// timezone (`schedule.timezone`, UTC if unset) so the monthly
+/// timezone (`ctx.zone`: `schedule.timezone`, else `TZ`, else Berlin) so the monthly
 /// leaderboard rolls over at local, not UTC, midnight on the 1st. On the
 /// rare local-midnight DST gap, falls back to the current wall-clock
 /// instant, which is still safely within the target month.
@@ -752,7 +752,7 @@ fn month_start_utc(tz: Tz, local_now: chrono::DateTime<Tz>) -> chrono::DateTime<
 /// separate monthly state to keep in sync and a restart or month rollover
 /// can't duplicate or drift scores.
 pub async fn build_monthly_leaderboard(ctx: &BotContext) -> Option<String> {
-    let tz: Tz = ctx.config.schedule.timezone;
+    let tz: Tz = ctx.zone.tz();
     let month_start = current_month_start_utc(tz);
 
     let board = duels::standings(&ctx.db.duel_entries(Some(month_start)).await.ok()?);
@@ -922,7 +922,7 @@ async fn cmd_fastest(ctx: &BotContext) -> Result<Option<String>> {
 
 async fn cmd_gameinfo(ctx: &BotContext) -> Result<Option<String>> {
     let s = &ctx.config.schedule;
-    let tz = &s.timezone;
+    let tz = &ctx.zone;
 
     let times_str = if s.game_times.is_empty() {
         "not scheduled".to_owned()
@@ -1138,7 +1138,7 @@ mod tests {
 
     #[test]
     fn month_start_utc_handles_december_to_january_rollover() {
-        let tz = chrono_tz::UTC;
+        let tz = Tz::UTC;
         let local_now = tz.with_ymd_and_hms(2026, 1, 5, 10, 0, 0).unwrap();
 
         let start = month_start_utc(tz, local_now);

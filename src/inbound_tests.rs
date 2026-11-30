@@ -65,6 +65,7 @@ async fn geo_bot_looking_up_at(nominatim: &str) -> Geo {
     db.migrate().await.unwrap();
     let mut config: Config = toml::from_str(include_str!("../tests/deployed.config.toml")).unwrap();
     config.web = None;
+    let zone = mxbot_common::clock::Zone::or_env(config.schedule.timezone).unwrap();
     let ctx = BotContext {
         state: Arc::new(Mutex::new(State::default())),
         state_path: store.join("state.json"),
@@ -72,6 +73,7 @@ async fn geo_bot_looking_up_at(nominatim: &str) -> Geo {
         admin_users: bot.admins().clone(),
         room_id: room(GAME).to_owned(),
         active_game: Arc::new(Mutex::new(None)),
+        zone,
         client: bot.client.clone(),
         db,
         join_state: Arc::new(Mutex::new(JoinState {

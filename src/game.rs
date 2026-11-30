@@ -337,7 +337,7 @@ pub async fn start_round(
             // Mark slot as done so we don't retry.
             if let Some(slot) = slot {
                 let today = chrono::Utc::now()
-                    .with_timezone(&ctx.config.schedule.timezone)
+                    .with_timezone(&ctx.zone.tz())
                     .date_naive();
                 let mut st = ctx.state.lock().await;
                 st.mark_slot_played(&slot, today);
@@ -523,7 +523,7 @@ pub async fn start_round(
 
     if let Some(slot) = slot {
         let today = chrono::Utc::now()
-            .with_timezone(&ctx.config.schedule.timezone)
+            .with_timezone(&ctx.zone.tz())
             .date_naive();
         let mut st = ctx.state.lock().await;
         st.mark_slot_played(&slot, today);
@@ -2813,7 +2813,7 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
         .ok();
         if let Some(slot) = &pj.slot {
             let today = chrono::Utc::now()
-                .with_timezone(&ctx.config.schedule.timezone)
+                .with_timezone(&ctx.zone.tz())
                 .date_naive();
             let mut st = ctx.state.lock().await;
             st.mark_slot_played(slot, today);
@@ -2977,7 +2977,7 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
         st.active_round = None;
         if let Some(slot) = &pj.slot {
             let today = chrono::Utc::now()
-                .with_timezone(&ctx.config.schedule.timezone)
+                .with_timezone(&ctx.zone.tz())
                 .date_naive();
             st.mark_slot_played(slot, today);
         }

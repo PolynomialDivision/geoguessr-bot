@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::Result;
 use mxbot_common::{
+    clock::Zone,
     dispatch::{Call, Command, Event, InboundBuilder, Lanes, Reaction, Rooms},
     format::Text,
     matrix_sdk::{
@@ -80,6 +81,9 @@ pub struct BotContext {
     pub admin_users: HashSet<OwnedUserId>,
     pub room_id: OwnedRoomId,
     pub active_game: Arc<Mutex<Option<ActiveGame>>>,
+    /// The zone of the game times and the monthly board: `[schedule] timezone`, else `TZ`, else
+    /// Europe/Berlin (`Zone::or_env`).
+    pub zone: Zone,
     pub client: Client,
     pub db: Arc<db::Db>,
     /// Tracks participants who have opted in to the upcoming round.
@@ -197,6 +201,8 @@ async fn main() -> Result<()> {
         web.apply_public_url_override(std::env::var(config::PUBLIC_URL_ENV).ok());
         info!("Web public URL: {}", web.public_url);
     }
+    let zone = Zone::or_env(config.schedule.timezone)?;
+    info!("Game times in {zone}");
     let config = Arc::new(config);
 
     let store_path = mxbot_common::config::store_path_from_env();
@@ -241,6 +247,7 @@ async fn main() -> Result<()> {
         admin_users: bot.admins().clone(),
         room_id: room_id.clone(),
         active_game: Arc::new(Mutex::new(None)),
+        zone,
         client: client.clone(),
         db,
         join_state,

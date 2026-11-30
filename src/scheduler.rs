@@ -1,14 +1,36 @@
-use std::future::Future;
+//! When the games start, on `mxbot_common::schedule`: a job per daily game time, whose slot
+//! is the join message (`reminder_before_secs` before the game, whole minutes), recorded in
+//! `state.json`'s `last_game_dates` ("HH:MM" of the game → date of the join message) before
+//! the round starts; and the one-time games of `!schedulegeo` (`scheduled_once`) as a book.
+//! Both may start up to five minutes late (a restart); a daily game that finds a game running
+//! waits within that time, a one-time game is dropped.
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike, Utc};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use matrix_sdk::Client;
-use mxbot_common::{matrix_sdk, supervise::Alive};
+use mxbot_common::{
+    config::TimeOfDay,
+    matrix_sdk,
+    schedule::{self, Book, Delivery, Job, Ledger, Once, Outcome, Rounds, Rule, Runner, Slot},
+    supervise::Alive,
+};
 use tracing::{error, info, warn};
 
 use crate::{config::ScheduleConfig, game::GameOverrides, state::ScheduledOnce, BotContext};
 
-/// A round a minute.
-const ROUND: std::time::Duration = std::time::Duration::from_secs(60);
+/// A round a minute at least: a game `!schedulegeo` adds for the next minutes is seen in time.
+const ROUND: Duration = Duration::from_secs(60);
+
+/// How late a join message may still go out (a restart): five minutes, the end not included.
+const CATCH_UP: Duration = Duration::from_nanos(5 * 60 * 1_000_000_000 - 1);
 
 /// A round the scheduler starts.
 pub(crate) enum Game {
@@ -51,351 +73,231 @@ impl Start for Spawn {
     }
 }
 
-/// The scheduler of the daily and the one-time games: one round at a time of one's choice.
-#[cfg(test)]
+/// The scheduler of the daily and the one-time games.
 pub(crate) struct Scheduler<S> {
     ctx: BotContext,
     start: S,
+    daily: Vec<(String, Runner)>,
+    once: Once,
+    /// A round was started in this round of the scheduler: a second waits or is dropped.
+    started: Arc<AtomicBool>,
+    alive: Option<Alive>,
 }
 
-#[cfg(test)]
 impl<S: Start> Scheduler<S> {
+    #[cfg(test)]
     pub(crate) fn new(ctx: BotContext, start: S) -> Self {
-        Self { ctx, start }
+        Self::build(ctx, start, None)
     }
 
-    /// One round at `now`.
-    pub(crate) async fn round(&mut self, now: DateTime<Utc>) {
-        tick(&self.ctx, now, &mut self.start).await.unwrap();
+    /// The scheduler reporting its rounds to `alive` for the status file: a game started → ok,
+    /// a slot without one → idle; the next join message as the next due.
+    fn reporting(ctx: BotContext, start: S, alive: Alive) -> Self {
+        Self::build(ctx, start, Some(alive))
+    }
+
+    fn build(ctx: BotContext, start: S, alive: Option<Alive>) -> Self {
+        let started = Arc::new(AtomicBool::new(false));
+        let zone = ctx.zone;
+        let reminder = ctx.config.schedule.reminder_before_secs;
+        let daily = ctx
+            .config
+            .schedule
+            .game_times
+            .iter()
+            .map(|game| {
+                let fire = join_time(*game, reminder);
+                let busy = busy(&ctx, &started);
+                let job = Job::new(
+                    format!("game {game}"),
+                    zone,
+                    Delivery::AtMostOnce,
+                    CATCH_UP,
+                    move || Some(Rule::daily(fire)),
+                )
+                .entry(game.to_string())
+                .wait_while(busy, ROUND)
+                .max_sleep(ROUND);
+                let runner = Runner::new(job);
+                let runner = match &alive {
+                    Some(alive) => runner.report_to(alive.clone()),
+                    None => runner,
+                };
+                (game.to_string(), runner)
+            })
+            .collect();
+        let once = Once::new("one-time games", CATCH_UP);
+        let once = match &alive {
+            Some(alive) => once.report_to(alive.clone()),
+            None => once,
+        };
+        Self {
+            ctx,
+            start,
+            daily,
+            once,
+            started,
+            alive,
+        }
     }
 }
 
+impl<S: Start> Rounds for Scheduler<S> {
+    async fn round(&mut self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.started.store(false, Ordering::SeqCst);
+        let ledger = Played(self.ctx.clone());
+        let mut wakes = Vec::new();
+        for (game, runner) in &mut self.daily {
+            let started = &self.started;
+            let mut due = None;
+            let mut work = |_slot: Slot| {
+                info!("Scheduled game firing for slot {game}");
+                started.store(true, Ordering::SeqCst);
+                due = Some(Game::Slot(game.clone()));
+                async { Outcome::Done }
+            };
+            wakes.push(runner.round(&ledger, now, &mut work).await);
+            // Recorded before it starts (the ledger, in the round): a restart never runs it twice.
+            if let Some(game) = due {
+                self.start.start(game).await;
+            }
+        }
+        let book = OneTime {
+            ctx: self.ctx.clone(),
+        };
+        let is_busy = busy(&self.ctx, &self.started);
+        let started = &self.started;
+        let mut due = Vec::new();
+        let mut work = |entry: ScheduledOnce| {
+            let go = !is_busy();
+            if go {
+                info!("One-time game firing for {}", entry.game_time);
+                started.store(true, Ordering::SeqCst);
+            } else {
+                warn!(
+                    "One-time game at {} would fire now but a game is already running: dropped",
+                    entry.game_time
+                );
+            }
+            if go {
+                due.push(Game::Once(GameOverrides {
+                    reminder_before_secs: entry.reminder_before_secs,
+                    answer_timeout_secs: entry.answer_timeout_secs,
+                    guesses_per_round: entry.guesses_per_round,
+                }));
+            }
+            async move {
+                if go {
+                    Outcome::Done
+                } else {
+                    Outcome::Skipped
+                }
+            }
+        };
+        wakes.push(self.once.round(&book, now, &mut work).await);
+        // Taken off the book before it starts: a restart never runs it twice.
+        for game in due {
+            self.start.start(game).await;
+        }
+        if let Some(alive) = &self.alive {
+            let due = schedule::earliest(self.daily.iter().map(|(_, r)| r.due()));
+            alive.next_due(due.map(std::time::SystemTime::from));
+        }
+        schedule::earliest(wakes)
+    }
+}
+
+/// Whether a game runs or was started in this round (a round in its join phase does not count:
+/// the game is set when the images go out, as before).
+fn busy(ctx: &BotContext, started: &Arc<AtomicBool>) -> impl Fn() -> bool + Send + Sync + 'static {
+    let (active, started) = (ctx.active_game.clone(), started.clone());
+    move || started.load(Ordering::SeqCst) || active.try_lock().map_or(true, |game| game.is_some())
+}
+
+/// The join message's time of day for a game at `game`: `reminder` seconds before it, whole
+/// minutes, the evening before for a game early in the morning.
+fn join_time(game: TimeOfDay, reminder: u64) -> TimeOfDay {
+    let secs = (i64::from(game.hour * 3600 + game.minute * 60) - reminder as i64).rem_euclid(86400);
+    TimeOfDay::new((secs / 3600) as u32, (secs % 3600 / 60) as u32)
+}
+
+/// The daily games' ledger: `last_game_dates` in `state.json`, "HH:MM" of the game → the date
+/// its join message went out.
+struct Played(BotContext);
+
+impl Ledger for Played {
+    async fn is_done(&self, entry: &str, slot: &Slot) -> anyhow::Result<bool> {
+        let state = self.0.state.lock().await;
+        Ok(state.last_game_dates.get(entry) == Some(&slot.local.date()))
+    }
+
+    async fn mark_done(&self, entry: &str, slot: &Slot) -> anyhow::Result<()> {
+        let mut state = self.0.state.lock().await;
+        state
+            .last_game_dates
+            .insert(entry.to_owned(), slot.local.date());
+        // As before: the round starts also when the file could not be written.
+        state.save(&self.0.state_path).await.ok();
+        Ok(())
+    }
+}
+
+/// The one-time games: `scheduled_once` in `state.json`.
+struct OneTime {
+    ctx: BotContext,
+}
+
+impl Book for OneTime {
+    type Entry = ScheduledOnce;
+
+    async fn entries(&self) -> Vec<ScheduledOnce> {
+        self.ctx.state.lock().await.scheduled_once.clone()
+    }
+
+    fn at(&self, entry: &ScheduledOnce) -> Option<DateTime<Utc>> {
+        let (hour, minute) = ScheduleConfig::parse_game_time(&entry.game_time)?;
+        let reminder = entry
+            .reminder_before_secs
+            .unwrap_or(self.ctx.config.schedule.reminder_before_secs);
+        let fire = i64::from(hour * 3600 + minute * 60) - reminder as i64;
+        let fire = fire.rem_euclid(86400) / 60 * 60;
+        let local = entry.date.and_time(NaiveTime::MIN) + TimeDelta::seconds(fire);
+        Some(self.ctx.zone.at(local))
+    }
+
+    async fn take(&self, entry: &ScheduledOnce, _now: DateTime<Utc>) -> anyhow::Result<()> {
+        let mut state = self.ctx.state.lock().await;
+        state.scheduled_once.retain(|e| e != entry);
+        // As before: it runs also when the file could not be written.
+        state.save(&self.ctx.state_path).await.ok();
+        Ok(())
+    }
+}
+
+/// The scheduler for the rest of the bot's life: a round at each join message and at least
+/// every minute.
 pub async fn run(ctx: BotContext, client: Client, alive: Alive) {
     info!("GeoGuessr scheduler started");
-    // For the status file: a round should succeed every minute.
-    alive.expect_every(ROUND);
-    let mut spawn = Spawn {
+    let spawn = Spawn {
         ctx: ctx.clone(),
         client,
     };
-    loop {
-        alive.tick();
-        match tick(&ctx, chrono::Utc::now(), &mut spawn).await {
-            Ok(true) => alive.ok(),
-            Ok(false) => alive.idle(),
-            Err(e) => {
-                error!("Scheduler error: {e}");
-                alive.failed(format!("scheduler round failed: {e}"));
-            }
-        }
-        alive.next_due(next_fire(&ctx));
-        tokio::time::sleep(ROUND).await;
-    }
-}
-
-/// When the next recurring game fires (its join message), for the status file.
-fn next_fire(ctx: &BotContext) -> Option<std::time::SystemTime> {
-    let tz = ctx.config.schedule.timezone;
-    let now = chrono::Utc::now().with_timezone(&tz).naive_local();
-    let offset = ctx.config.schedule.reminder_before_secs as i64;
-    let fire_secs = ctx
-        .config
-        .schedule
-        .game_times
-        .iter()
-        .map(|t| (t.hour * 3600 + t.minute * 60) as i64 - offset);
-    let next = next_fire_after(now, fire_secs)?;
-    next.and_local_timezone(tz)
-        .earliest()
-        .map(|at| std::time::SystemTime::from(at.with_timezone(&chrono::Utc)))
-}
-
-/// The first fire moment (seconds after local midnight, whole minutes as [`due`] counts
-/// them) strictly after `now`, today or tomorrow.
-fn next_fire_after(
-    now: NaiveDateTime,
-    fire_secs: impl Iterator<Item = i64>,
-) -> Option<NaiveDateTime> {
-    let midnight = now.date().and_time(chrono::NaiveTime::MIN);
-    fire_secs
-        .map(|secs| {
-            let today = midnight + chrono::Duration::seconds(secs.rem_euclid(86400) / 60 * 60);
-            if today > now {
-                today
-            } else {
-                today + chrono::Duration::days(1)
-            }
-        })
-        .min()
-}
-
-/// How late a tick may still fire a slot: the loop sleeps a minute *after*
-/// each tick, so now and then one skips a minute, and a restart takes a
-/// while. Matching the exact minute lost the game on those days.
-const CATCH_UP_SECS: i64 = 5 * 60;
-
-/// When a game whose join message fires at `fire_secs` after local midnight
-/// is due, as of local `now`.
-#[derive(Debug, PartialEq)]
-enum Due {
-    /// Fire now: it was due on this (local) date, at most `CATCH_UP_SECS` ago.
-    Now(NaiveDate),
-    /// Not yet, or long past.
-    No,
-}
-
-fn due(now: NaiveDateTime, fire_secs: i64) -> Due {
-    // Whole minutes, as the slots were always matched.
-    let fire_secs = fire_secs.rem_euclid(86400) / 60 * 60;
-    let now_secs = i64::from(now.time().num_seconds_from_midnight());
-    let late = now_secs - fire_secs;
-    let (late, date) = if late >= 0 {
-        (late, now.date())
-    } else {
-        // Fired just before midnight, yesterday.
-        (late + 86400, now.date().pred_opt().unwrap_or(now.date()))
-    };
-    if late < CATCH_UP_SECS {
-        Due::Now(date)
-    } else {
-        Due::No
-    }
-}
-
-/// Whether a game due on `date` at `fire_secs` is past its catch-up window.
-fn missed(now: NaiveDateTime, date: NaiveDate, fire_secs: i64) -> bool {
-    let fire = date.and_time(chrono::NaiveTime::MIN)
-        + chrono::Duration::seconds(fire_secs.rem_euclid(86400) / 60 * 60);
-    (now - fire).num_seconds() >= CATCH_UP_SECS
-}
-
-/// One scheduler round at `now`; `true` when it started a game.
-async fn tick(
-    ctx: &BotContext,
-    now: DateTime<Utc>,
-    start: &mut impl Start,
-) -> anyhow::Result<bool> {
-    let local_now = now.with_timezone(&ctx.config.schedule.timezone);
-    let local_date = local_now.date_naive();
-    let now = local_now.naive_local();
-    let offset = ctx.config.schedule.reminder_before_secs as i64;
-
-    // Guard: at most one round may be spawned per tick.
-    //
-    // active_game is only set inside play_free_guess (after the join-phase wait),
-    // so checking it here is not sufficient to prevent two concurrent spawns within
-    // the same tick, e.g. a recurring slot and a one-time slot resolving to the
-    // same wall-clock minute.  This flag closes that window.
-    let mut round_spawned = false;
-
-    // ── Recurring slots from config ───────────────────────────────────────────
-    for game_time in &ctx.config.schedule.game_times {
-        let (qh, qm) = (game_time.hour, game_time.minute);
-        // The slot's key in `last_game_dates`, as "HH:MM".
-        let time_str = &game_time.to_string();
-
-        let game_secs = (qh * 3600 + qm * 60) as i64;
-        let Due::Now(fire_date) = due(now, game_secs - offset) else {
-            continue;
-        };
-
-        {
-            let state = ctx.state.lock().await;
-            if state.last_game_dates.get(time_str.as_str()) == Some(&fire_date) {
-                continue;
-            }
-        }
-
-        {
-            let ag = ctx.active_game.lock().await;
-            if ag.is_some() {
-                warn!("Scheduler: fire time for {time_str} but a game is already running");
-                continue;
-            }
-        }
-
-        if round_spawned {
-            warn!("Scheduler: fire time for {time_str} skipped, another round was already spawned this tick");
-            continue;
-        }
-
-        // Mark the slot as done *before* spawning so the next tick (60 s later)
-        // doesn't re-fire it if the round is still in its join phase and
-        // active_game has not been set yet.
-        {
-            let mut state = ctx.state.lock().await;
-            state.last_game_dates.insert(time_str.clone(), fire_date);
-            state.save(&ctx.state_path).await.ok();
-        }
-
-        info!("Scheduled game firing for slot {time_str}");
-        round_spawned = true;
-        start.start(Game::Slot(time_str.clone())).await;
-    }
-
-    // ── One-time games (!schedulegeo) ─────────────────────────────────────────
-    let once_entries: Vec<ScheduledOnce> = ctx.state.lock().await.scheduled_once.clone();
-
-    for entry in once_entries {
-        if entry.date > local_date {
-            continue;
-        }
-
-        let (qh, qm) = match ScheduleConfig::parse_game_time(&entry.game_time) {
-            Some(t) => t,
-            None => {
-                warn!(
-                    "Invalid scheduled_once time {:?}, removing",
-                    entry.game_time
-                );
-                let mut state = ctx.state.lock().await;
-                state.scheduled_once.retain(|e| e != &entry);
-                state.save(&ctx.state_path).await.ok();
-                continue;
-            }
-        };
-
-        let reminder = entry
-            .reminder_before_secs
-            .unwrap_or(ctx.config.schedule.reminder_before_secs);
-        let game_secs = (qh * 3600 + qm * 60) as i64;
-        let fire_secs = (game_secs - reminder as i64).rem_euclid(86400);
-        let fire_hour = (fire_secs / 3600) as u32;
-        let fire_min = ((fire_secs % 3600) / 60) as u32;
-
-        if due(now, fire_secs) != Due::Now(entry.date) {
-            if missed(now, entry.date, fire_secs) {
-                // The bot was down then: drop it, or it's listed forever.
-                warn!(
-                    "One-time game at {} on {} was missed, removing",
-                    entry.game_time, entry.date
-                );
-                let mut state = ctx.state.lock().await;
-                state.scheduled_once.retain(|e| e != &entry);
-                state.save(&ctx.state_path).await.ok();
-            }
-            continue;
-        }
-
-        // Remove before spawning so a restart can't double-fire.
-        {
-            let mut state = ctx.state.lock().await;
-            state.scheduled_once.retain(|e| e != &entry);
-            state.save(&ctx.state_path).await.ok();
-        }
-
-        {
-            let ag = ctx.active_game.lock().await;
-            if ag.is_some() {
-                warn!(
-                    "One-time game at {} would fire now but a game is already running: dropped",
-                    entry.game_time,
-                );
-                continue;
-            }
-        }
-
-        if round_spawned {
-            warn!(
-                "One-time game at {} dropped: another round was already spawned this tick",
-                entry.game_time,
-            );
-            continue;
-        }
-
-        info!(
-            "One-time game firing for {} (fire at {fire_hour}:{fire_min:02})",
-            entry.game_time
-        );
-        round_spawned = true;
-        let overrides = GameOverrides {
-            reminder_before_secs: entry.reminder_before_secs,
-            answer_timeout_secs: entry.answer_timeout_secs,
-            guesses_per_round: entry.guesses_per_round,
-        };
-        start.start(Game::Once(overrides)).await;
-    }
-
-    Ok(round_spawned)
+    let scheduler = Scheduler::reporting(ctx, spawn, alive.clone());
+    schedule::drive(scheduler, Some(alive), ROUND, None).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn at(day: u32, h: u32, m: u32, s: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(2026, 10, day)
-            .unwrap()
-            .and_hms_opt(h, m, s)
-            .unwrap()
-    }
-
     #[test]
-    fn a_slot_is_due_from_its_minute_for_the_catch_up_window() {
-        let nine = 9 * 3600;
-        assert_eq!(due(at(22, 8, 59, 59), nine), Due::No);
-        assert_eq!(due(at(22, 9, 0, 0), nine), Due::Now(at(22, 0, 0, 0).date()));
-        // A tick that skipped the minute, or a restart, still fires it.
-        assert_eq!(due(at(22, 9, 1, 0), nine), Due::Now(at(22, 0, 0, 0).date()));
-        assert_eq!(
-            due(at(22, 9, 4, 59), nine),
-            Due::Now(at(22, 0, 0, 0).date())
-        );
-        assert_eq!(due(at(22, 9, 5, 0), nine), Due::No);
-        // Seconds in the fire time (a trimmed reminder) count from its minute.
-        assert_eq!(
-            due(at(22, 9, 0, 10), nine + 30),
-            Due::Now(at(22, 0, 0, 0).date())
-        );
-    }
-
-    #[test]
-    fn a_slot_just_before_midnight_counts_for_its_own_day() {
-        let fire = 23 * 3600 + 58 * 60;
-        assert_eq!(
-            due(at(22, 23, 58, 30), fire),
-            Due::Now(at(22, 0, 0, 0).date())
-        );
-        assert_eq!(due(at(23, 0, 1, 0), fire), Due::Now(at(22, 0, 0, 0).date()));
-        assert_eq!(due(at(23, 0, 4, 0), fire), Due::No);
-        // A negative fire time (reminder before midnight) wraps to the day before.
-        assert_eq!(
-            due(at(22, 23, 0, 0), -3600),
-            Due::Now(at(22, 0, 0, 0).date())
-        );
-    }
-
-    #[test]
-    fn the_next_fire_is_the_first_slot_after_now() {
-        let slots = || [9 * 3600, 18 * 3600 + 30 * 60].into_iter();
-        assert_eq!(
-            next_fire_after(at(22, 8, 0, 0), slots()),
-            Some(at(22, 9, 0, 0))
-        );
-        assert_eq!(
-            next_fire_after(at(22, 9, 0, 0), slots()),
-            Some(at(22, 18, 30, 0)),
-            "strictly after"
-        );
-        assert_eq!(
-            next_fire_after(at(22, 20, 0, 0), slots()),
-            Some(at(23, 9, 0, 0))
-        );
-        // A reminder before midnight wraps to the evening before.
-        assert_eq!(
-            next_fire_after(at(22, 20, 0, 0), [-300].into_iter()),
-            Some(at(22, 23, 55, 0))
-        );
-        assert_eq!(next_fire_after(at(22, 20, 0, 0), [].into_iter()), None);
-    }
-
-    #[test]
-    fn a_one_time_game_is_missed_after_its_window() {
-        let date = at(22, 0, 0, 0).date();
-        let nine = 9 * 3600;
-        assert!(!missed(at(22, 8, 0, 0), date, nine));
-        assert!(!missed(at(22, 9, 4, 0), date, nine));
-        assert!(missed(at(22, 9, 5, 0), date, nine));
-        assert!(missed(at(23, 8, 0, 0), date, nine));
+    fn the_join_message_goes_out_its_reminder_before_the_game_in_whole_minutes() {
+        let t = TimeOfDay::new;
+        assert_eq!(join_time(t(13, 0), 14400), t(9, 0));
+        assert_eq!(join_time(t(13, 0), 0), t(13, 0));
+        // Seconds in the reminder count from the minute (as the slots always did).
+        assert_eq!(join_time(t(13, 0), 90), t(12, 58));
+        // Before midnight for a game early in the morning.
+        assert_eq!(join_time(t(0, 30), 3600), t(23, 30));
     }
 }
