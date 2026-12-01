@@ -1,10 +1,6 @@
-use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashMap, VecDeque},
-    path::Path,
-};
+use std::collections::{HashMap, VecDeque};
 
 use crate::{game::FreeGuess, sources::GeoImage};
 
@@ -155,14 +151,6 @@ impl State {
     pub fn mark_slot_played(&mut self, slot: &str, today: NaiveDate) {
         self.last_game_dates.entry(slot.to_owned()).or_insert(today);
     }
-
-    pub async fn load(path: &Path) -> Result<Self> {
-        mxbot_common::persist::load_json_or_default(path).await
-    }
-
-    pub async fn save(&self, path: &Path) -> Result<()> {
-        mxbot_common::persist::save_json_atomic(path, self).await
-    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -170,6 +158,25 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
+    use mxbot_common::persist::{IfDamaged, JsonFile};
+    use std::path::Path;
+
+    /// The file as `main` opens it, and a change that sets it all, as the tests before had
+    /// them.
+    impl State {
+        async fn load(path: &Path) -> Result<Self> {
+            Ok(JsonFile::<State>::open(path, IfDamaged::Fail)
+                .await?
+                .read(Clone::clone))
+        }
+
+        async fn save(&self, path: &Path) -> Result<()> {
+            let file = JsonFile::<State>::open(path, IfDamaged::Fail).await?;
+            file.change(|state| *state = self.clone()).await?;
+            Ok(())
+        }
+    }
     use crate::sources::GeoImage;
 
     fn sample_image() -> GeoImage {

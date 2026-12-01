@@ -45,19 +45,19 @@ fn utc(s: &str) -> DateTime<Utc> {
 async fn with_state(file: Value) -> crate::inbound_tests::Geo {
     let geo = geo_bot().await;
     std::fs::create_dir_all(&geo.store).unwrap();
-    std::fs::write(&geo.ctx.state_path, file.to_string()).unwrap();
+    std::fs::write(geo.ctx.state.path(), file.to_string()).unwrap();
     restart(&geo).await;
     geo
 }
 
 /// A restart: the state as the file has it.
 async fn restart(geo: &crate::inbound_tests::Geo) {
-    *geo.ctx.state.lock().await = State::load(&geo.ctx.state_path).await.unwrap();
+    geo.ctx.state.reload().await.unwrap();
 }
 
 /// The state file as JSON.
 fn file(geo: &crate::inbound_tests::Geo) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(&geo.ctx.state_path).unwrap()).unwrap()
+    serde_json::from_str(&std::fs::read_to_string(geo.ctx.state.path()).unwrap()).unwrap()
 }
 
 #[tokio::test]
@@ -108,7 +108,9 @@ async fn a_game_missed_while_down_starts_within_five_minutes_and_not_later() {
     scheduler.round(utc("2026-12-01T12:00:00Z")).await;
     assert!(started.games().is_empty());
     assert_eq!(
-        geo.ctx.state.lock().await.last_game_dates["13:00"].to_string(),
+        geo.ctx
+            .state
+            .read(|st| st.last_game_dates["13:00"].to_string()),
         "2026-11-30"
     );
     scheduler.round(utc("2026-12-02T08:00:00Z")).await;
@@ -128,7 +130,7 @@ async fn a_game_due_while_one_is_running_waits_and_starts_once_it_ended() {
     let mut scheduler = Scheduler::new(geo.ctx.clone(), started.clone());
     scheduler.round(utc("2026-12-01T08:00:00Z")).await;
     assert!(started.games().is_empty());
-    assert!(geo.ctx.state.lock().await.last_game_dates.is_empty());
+    assert!(geo.ctx.state.read(|st| st.last_game_dates.is_empty()));
     *geo.ctx.active_game.lock().await = None;
     scheduler.round(utc("2026-12-01T08:03:00Z")).await;
     assert_eq!(started.games(), ["slot 13:00"]);
@@ -199,7 +201,7 @@ async fn a_one_time_game_due_with_the_daily_one_is_dropped() {
     scheduler.round(utc("2026-12-01T08:00:00Z")).await;
     scheduler.round(utc("2026-12-01T08:01:00Z")).await;
     assert_eq!(started.games(), ["slot 13:00"]);
-    assert!(geo.ctx.state.lock().await.scheduled_once.is_empty());
+    assert!(geo.ctx.state.read(|st| st.scheduled_once.is_empty()));
 }
 
 #[tokio::test]

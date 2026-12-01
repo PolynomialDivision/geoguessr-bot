@@ -66,8 +66,12 @@ async fn geo_bot_looking_up_at(nominatim: &str) -> Geo {
     config.web = None;
     let zone = mxbot_common::clock::Zone::or_env(config.schedule.timezone).unwrap();
     let ctx = BotContext {
-        state: Arc::new(Mutex::new(State::default())),
-        state_path: store.join("state.json"),
+        state: mxbot_common::persist::JsonFile::open(
+            store.join("state.json"),
+            mxbot_common::persist::IfDamaged::Fail,
+        )
+        .await
+        .unwrap(),
         config: Arc::new(config),
         admin_users: bot.admins().clone(),
         room_id: room(GAME).to_owned(),
@@ -143,15 +147,12 @@ impl Geo {
             .map(ToString::to_string)
             .collect();
         players.sort();
-        let mut langs: Vec<_> = self
-            .ctx
-            .state
-            .lock()
-            .await
-            .user_langs
-            .iter()
-            .map(|(who, lang)| (who.clone(), lang.clone()))
-            .collect();
+        let mut langs: Vec<_> = self.ctx.state.read(|st| {
+            st.user_langs
+                .iter()
+                .map(|(who, lang)| (who.clone(), lang.clone()))
+                .collect()
+        });
         langs.sort();
         (players, langs)
     }
@@ -798,8 +799,7 @@ fn web_state(geo: &Geo) -> web::WebState {
     web::WebState {
         store: Arc::clone(&geo.ctx.web_tokens),
         active_game: Arc::clone(&geo.ctx.active_game),
-        state: Arc::clone(&geo.ctx.state),
-        state_path: geo.ctx.state_path.clone(),
+        state: geo.ctx.state.clone(),
         room_id: room(GAME).to_owned(),
         max_guesses: 0,
         public_url: "https://geo.example.org".to_owned(),
@@ -909,20 +909,22 @@ async fn the_image_cache_is_topped_up_at_the_start_and_then_every_hour() {
     let unconfirmed = |ctx: &BotContext| {
         let ctx = ctx.clone();
         async move {
-            ctx.state
-                .lock()
-                .await
-                .cached_guesses
-                .iter()
-                .filter(|img| img.source == "mapillary")
-                .count()
+            ctx.state.read(|st| {
+                st.cached_guesses
+                    .iter()
+                    .filter(|img| img.source == "mapillary")
+                    .count()
+            })
         }
     };
-    {
-        let mut st = geo.ctx.state.lock().await;
-        st.cached_guesses = (0..50).map(|_| image("local")).collect();
-        st.cached_guesses.push_back(image("mapillary"));
-    }
+    geo.ctx
+        .state
+        .change(|st| {
+            st.cached_guesses = (0..50).map(|_| image("local")).collect();
+            st.cached_guesses.push_back(image("mapillary"));
+        })
+        .await
+        .unwrap();
     let task = tokio::spawn(crate::refill_loop(geo.ctx.clone()));
     for _ in 0..100 {
         if unconfirmed(&geo.ctx).await == 0 {
@@ -933,10 +935,9 @@ async fn the_image_cache_is_topped_up_at_the_start_and_then_every_hour() {
     assert_eq!(unconfirmed(&geo.ctx).await, 0, "at the start");
     geo.ctx
         .state
-        .lock()
+        .change(|st| st.cached_guesses.push_back(image("mapillary")))
         .await
-        .cached_guesses
-        .push_back(image("mapillary"));
+        .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     task.abort();
     assert_eq!(unconfirmed(&geo.ctx).await, 1, "not again before an hour");

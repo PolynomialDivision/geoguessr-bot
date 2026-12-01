@@ -139,11 +139,14 @@ async fn cmd_cancelgeo(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
             }
         };
         let game_time = format!("{qh:02}:{qm:02}");
-        let mut state = ctx.state.lock().await;
-        let before = state.scheduled_once.len();
-        state.scheduled_once.retain(|e| e.game_time != game_time);
-        let removed = before - state.scheduled_once.len();
-        state.save(&ctx.state_path).await?;
+        let removed = ctx
+            .state
+            .change(|state| {
+                let before = state.scheduled_once.len();
+                state.scheduled_once.retain(|e| e.game_time != game_time);
+                before - state.scheduled_once.len()
+            })
+            .await?;
         return if removed == 0 {
             Ok(Some(bot_text(format!(
                 "⚠️ No scheduled game found for {game_time}."
@@ -159,14 +162,16 @@ async fn cmd_cancelgeo(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
     let abort = ctx.round_abort.lock().await.take();
     let had_game = ctx.active_game.lock().await.take().is_some();
 
-    let round_id_to_close = {
-        let mut st = ctx.state.lock().await;
-        let round_id = st.active_round.as_ref().map(|ar| ar.round_id);
-        st.active_round = None;
-        st.pending_join = None;
-        st.save(&ctx.state_path).await.ok();
-        round_id
-    };
+    let round_id_to_close = ctx
+        .state
+        .change(|st| {
+            let round_id = st.active_round.as_ref().map(|ar| ar.round_id);
+            st.active_round = None;
+            st.pending_join = None;
+            round_id
+        })
+        .await
+        .unwrap_or_else(|not_saved| not_saved.value);
 
     let had_join = round_id_to_close.is_some() || had_game;
 
@@ -215,7 +220,7 @@ async fn cmd_schedulegeo(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
 
     // No args → list pending.
     if args.is_empty() {
-        let entries = ctx.state.lock().await.scheduled_once.clone();
+        let entries = ctx.state.read(|st| st.scheduled_once.clone());
         if entries.is_empty() {
             return Ok(Some(bot_text(
                 "No one-time games scheduled.\n\
@@ -366,19 +371,24 @@ async fn cmd_schedulegeo(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
         guesses_per_round: guesses_override,
     };
 
-    {
-        let mut state = ctx.state.lock().await;
-        if state
-            .scheduled_once
-            .iter()
-            .any(|e| e.game_time == game_time && e.date == date)
-        {
-            return Ok(Some(bot_text(format!(
-                "⚠️ A game at {game_time} on {date} is already scheduled."
-            ))));
-        }
-        state.scheduled_once.push(entry);
-        state.save(&ctx.state_path).await?;
+    let added = ctx
+        .state
+        .change(|state| {
+            if state
+                .scheduled_once
+                .iter()
+                .any(|e| e.game_time == game_time && e.date == date)
+            {
+                return false;
+            }
+            state.scheduled_once.push(entry);
+            true
+        })
+        .await?;
+    if !added {
+        return Ok(Some(bot_text(format!(
+            "⚠️ A game at {game_time} on {date} is already scheduled."
+        ))));
     }
 
     let day_str = if date == local_now.date_naive() {
@@ -411,9 +421,9 @@ async fn cmd_schedulegeo(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
 // ── !prefetch ─────────────────────────────────────────────────────────────────
 
 async fn cmd_prefetch(ctx: &BotContext) -> Result<Option<String>> {
-    let before = ctx.state.lock().await.cached_guesses.len();
+    let before = ctx.state.read(|st| st.cached_guesses.len());
     game::prefetch_if_needed(ctx, before + 5).await;
-    let after = ctx.state.lock().await.cached_guesses.len();
+    let after = ctx.state.read(|st| st.cached_guesses.len());
     Ok(Some(format!("✅ Image cache: {before} → {after}")))
 }
 
@@ -430,7 +440,7 @@ async fn cmd_setschedule(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
     let args: Vec<&str> = rest.split_whitespace().collect();
 
     if args.is_empty() {
-        let ov = ctx.state.lock().await.schedule_overrides.clone();
+        let ov = ctx.state.read(|st| st.schedule_overrides.clone());
         let guesses = ov
             .guesses_per_round
             .map(|n| n.to_string())
@@ -455,9 +465,11 @@ async fn cmd_setschedule(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
 
     if args == ["reset"] {
         {
-            let mut st = ctx.state.lock().await;
-            st.schedule_overrides = Default::default();
-            st.save(&ctx.state_path).await?;
+            ctx.state
+                .change(|st| {
+                    st.schedule_overrides = Default::default();
+                })
+                .await?;
         }
         return Ok(Some(bot_text(
             "✅ Schedule overrides cleared. Using the config defaults.".to_owned(),
@@ -513,17 +525,19 @@ async fn cmd_setschedule(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
     }
 
     {
-        let mut st = ctx.state.lock().await;
-        if let Some(n) = guesses_override {
-            st.schedule_overrides.guesses_per_round = Some(n);
-        }
-        if let Some(n) = photos_override {
-            st.schedule_overrides.photos_per_location = Some(n);
-        }
-        if let Some(n) = timeout_override {
-            st.schedule_overrides.answer_timeout_secs = Some(n);
-        }
-        st.save(&ctx.state_path).await?;
+        ctx.state
+            .change(|st| {
+                if let Some(n) = guesses_override {
+                    st.schedule_overrides.guesses_per_round = Some(n);
+                }
+                if let Some(n) = photos_override {
+                    st.schedule_overrides.photos_per_location = Some(n);
+                }
+                if let Some(n) = timeout_override {
+                    st.schedule_overrides.answer_timeout_secs = Some(n);
+                }
+            })
+            .await?;
     }
 
     let mut parts = Vec::new();
@@ -976,11 +990,7 @@ async fn cmd_lang(ctx: &BotContext, sender: &OwnedUserId, rest: &str) -> Result<
     if arg.is_empty() {
         let current = ctx
             .state
-            .lock()
-            .await
-            .user_langs
-            .get(sender.as_str())
-            .cloned()
+            .read(|st| st.user_langs.get(sender.as_str()).cloned())
             .unwrap_or_else(|| "en".to_owned());
         let label = game::lang_label(&current);
         return Ok(Some(bot_text(format!(
@@ -1006,10 +1016,12 @@ async fn cmd_lang(ctx: &BotContext, sender: &OwnedUserId, rest: &str) -> Result<
     let label = game::lang_label(lang);
 
     {
-        let mut st = ctx.state.lock().await;
-        st.user_langs
-            .insert(sender.as_str().to_owned(), lang.to_owned());
-        st.save(&ctx.state_path).await?;
+        ctx.state
+            .change(|st| {
+                st.user_langs
+                    .insert(sender.as_str().to_owned(), lang.to_owned());
+            })
+            .await?;
     }
 
     Ok(Some(bot_text(format!(

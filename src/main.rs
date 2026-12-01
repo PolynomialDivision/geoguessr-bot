@@ -3,10 +3,12 @@
 
 use std::{
     collections::HashSet,
-    path::PathBuf,
     sync::{atomic::AtomicU32, Arc},
     time::Duration,
 };
+// for the tests (`use super::*`)
+#[cfg(test)]
+use std::path::PathBuf;
 
 use anyhow::Result;
 use mxbot_common::{
@@ -17,6 +19,7 @@ use mxbot_common::{
         ruma::{OwnedEventId, OwnedRoomId, OwnedUserId},
         Client,
     },
+    persist::{IfDamaged, JsonFile},
     schedule,
     send::{self, SendKey},
     supervise::{supervise, supervise_ticking},
@@ -78,8 +81,8 @@ impl Default for JoinState {
 
 #[derive(Clone)]
 pub struct BotContext {
-    pub state: Arc<Mutex<State>>,
-    pub state_path: PathBuf,
+    /// `store/state.json`; a file that does not parse stops the start.
+    pub state: JsonFile<State>,
     pub config: Arc<Config>,
     pub admin_users: HashSet<OwnedUserId>,
     pub room_id: OwnedRoomId,
@@ -118,7 +121,9 @@ impl BotContext {
     /// Effective guesses-per-round: schedule_overrides beats static config.
     /// Per-game overrides (ScheduledOnce) are handled at the call site.
     pub async fn effective_guesses_per_round(&self) -> usize {
-        let ov = self.state.lock().await.schedule_overrides.guesses_per_round;
+        let ov = self
+            .state
+            .read(|st| st.schedule_overrides.guesses_per_round);
         ov.unwrap_or(self.config.schedule.guesses_per_round) as usize
     }
 
@@ -126,10 +131,7 @@ impl BotContext {
     pub async fn effective_answer_timeout(&self) -> u64 {
         let ov = self
             .state
-            .lock()
-            .await
-            .schedule_overrides
-            .answer_timeout_secs;
+            .read(|st| st.schedule_overrides.answer_timeout_secs);
         ov.unwrap_or(self.config.schedule.answer_timeout_secs)
     }
 
@@ -137,10 +139,7 @@ impl BotContext {
     pub async fn effective_photos_per_location(&self) -> usize {
         let ov = self
             .state
-            .lock()
-            .await
-            .schedule_overrides
-            .photos_per_location;
+            .read(|st| st.schedule_overrides.photos_per_location);
         ov.unwrap_or(self.config.schedule.photos_per_location)
     }
 }
@@ -214,13 +213,14 @@ async fn main() -> Result<()> {
     let db = db::open(&store_path.join("geo.db")).await?;
     let db = Arc::new(db);
 
-    let state_path = store_path.join("state.json");
-    let mut st = State::load(&state_path).await?;
-    if st.created_at.is_none() {
-        st.created_at = Some(chrono::Utc::now());
-        st.save(&state_path).await?;
-    }
-    let state = Arc::new(Mutex::new(st));
+    let state: JsonFile<State> =
+        JsonFile::open(store_path.join("state.json"), IfDamaged::Fail).await?;
+    let now = chrono::Utc::now();
+    state
+        .change(|st| {
+            st.created_at.get_or_insert(now);
+        })
+        .await?;
 
     let room_id =
         mxbot_common::rooms::parse_room_id("[schedule] room_id", &config.schedule.room_id)?;
@@ -244,7 +244,6 @@ async fn main() -> Result<()> {
 
     let ctx = BotContext {
         state,
-        state_path,
         config: Arc::clone(&config),
         admin_users: bot.admins().clone(),
         room_id: room_id.clone(),
@@ -269,8 +268,7 @@ async fn main() -> Result<()> {
         let web_state = web::WebState {
             store: Arc::clone(&web_tokens),
             active_game: Arc::clone(&ctx.active_game),
-            state: Arc::clone(&ctx.state),
-            state_path: ctx.state_path.clone(),
+            state: ctx.state.clone(),
             room_id: room_id.clone(),
             max_guesses: config.schedule.max_guesses_per_player,
             public_url: web_cfg.public_url.clone(),
@@ -290,7 +288,7 @@ async fn main() -> Result<()> {
 
     // Resume a pending join phase that was interrupted by a restart.
     {
-        let pending = ctx.state.lock().await.pending_join.clone();
+        let pending = ctx.state.read(|st| st.pending_join.clone());
         if let Some(pj) = pending {
             let now_utc = chrono::Utc::now();
             if pj.game_at_utc > now_utc {
@@ -316,16 +314,19 @@ async fn main() -> Result<()> {
             } else {
                 // Game time already passed: discard the stale pending join.
                 info!("Discarding stale pending_join (game_at was in the past)");
-                let mut st = ctx.state.lock().await;
-                st.pending_join = None;
-                st.save(&ctx.state_path).await.ok();
+                ctx.state
+                    .change(|st| {
+                        st.pending_join = None;
+                    })
+                    .await
+                    .ok();
             }
         }
     }
 
     // Resume an active round interrupted by a restart.
     {
-        let active = ctx.state.lock().await.active_round.clone();
+        let active = ctx.state.read(|st| st.active_round.clone());
         if let Some(ar) = active {
             info!(
                 "Resuming active round {} (guess {}/{})",
@@ -443,7 +444,7 @@ async fn free_guess(ctx: &BotContext, event: &Event, query: String) {
     let msg = match place {
         Some(_) => {
             if accepted == Some(true) {
-                game::persist_guesses(&ctx.state, &ctx.state_path, &ctx.active_game).await;
+                game::persist_guesses(&ctx.state, &ctx.active_game).await;
             }
             guess_answer(sender, &query, accepted)
         }
@@ -468,10 +469,13 @@ async fn on_reaction(ctx: &BotContext, event: &Event, reaction: &Reaction) {
     // Flag reaction → save language preference AND join the game.
     if let Some(lang) = game::flag_to_lang(&reaction.key) {
         {
-            let mut st = ctx.state.lock().await;
-            st.user_langs
-                .insert(event.sender.as_str().to_owned(), lang.to_owned());
-            st.save(&ctx.state_path).await.ok();
+            ctx.state
+                .change(|st| {
+                    st.user_langs
+                        .insert(event.sender.as_str().to_owned(), lang.to_owned());
+                })
+                .await
+                .ok();
         }
         ctx.join_state
             .lock()

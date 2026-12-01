@@ -5,6 +5,7 @@ use mxbot_common::media;
 use mxbot_common::{
     format::{Message, Notify, Text},
     live::{Live, View},
+    persist::JsonFile,
     pins::{self, PinOutcome, Pins},
     send::{self, SendKey},
 };
@@ -22,7 +23,7 @@ use matrix_sdk::{
 };
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
@@ -135,8 +136,7 @@ impl ActiveGame {
 /// them. Called after every accepted submission (the room command and the web
 /// form); nothing to do while no guess is open.
 pub async fn persist_guesses(
-    state: &Arc<Mutex<State>>,
-    state_path: &Path,
+    state: &JsonFile<State>,
     active_game: &Arc<Mutex<Option<ActiveGame>>>,
 ) {
     let guesses = {
@@ -149,12 +149,14 @@ pub async fn persist_guesses(
             None => return,
         }
     };
-    let mut st = state.lock().await;
-    let Some(open) = st.active_round.as_mut().and_then(|ar| ar.open.as_mut()) else {
-        return;
-    };
-    open.guesses = guesses;
-    if let Err(e) = st.save(state_path).await {
+    let saved = state
+        .change(|st| {
+            if let Some(open) = st.active_round.as_mut().and_then(|ar| ar.open.as_mut()) {
+                open.guesses = guesses;
+            }
+        })
+        .await;
+    if let Err(e) = saved {
         warn!("GeoGuessr: could not save the guesses to the state file: {e}");
     }
 }
@@ -287,15 +289,18 @@ pub async fn start_round(
         // Persist the join phase so a restart can resume it.
         {
             let game_at_utc = chrono::Utc::now() + chrono::Duration::seconds(reminder_secs as i64);
-            let mut st = ctx.state.lock().await;
-            st.pending_join = Some(PendingJoin {
-                event_id: join_event_id.to_string(),
-                join_emoji: emoji.clone(),
-                slot: slot.clone(),
-                game_at_utc,
-                answer_timeout_secs: answer_timeout_secs_cfg,
-            });
-            st.save(&ctx.state_path).await.ok();
+            ctx.state
+                .change(|st| {
+                    st.pending_join = Some(PendingJoin {
+                        event_id: join_event_id.to_string(),
+                        join_emoji: emoji.clone(),
+                        slot: slot.clone(),
+                        game_at_utc,
+                        answer_timeout_secs: answer_timeout_secs_cfg,
+                    });
+                })
+                .await
+                .ok();
         }
 
         // Wait for the join window.
@@ -321,9 +326,12 @@ pub async fn start_round(
 
         // Clear pending_join: join window is over.
         {
-            let mut st = ctx.state.lock().await;
-            st.pending_join = None;
-            st.save(&ctx.state_path).await.ok();
+            ctx.state
+                .change(|st| {
+                    st.pending_join = None;
+                })
+                .await
+                .ok();
         }
 
         if participants.is_empty() {
@@ -339,9 +347,12 @@ pub async fn start_round(
                 let today = chrono::Utc::now()
                     .with_timezone(&ctx.zone.tz())
                     .date_naive();
-                let mut st = ctx.state.lock().await;
-                st.mark_slot_played(&slot, today);
-                st.save(&ctx.state_path).await.ok();
+                ctx.state
+                    .change(|st| {
+                        st.mark_slot_played(&slot, today);
+                    })
+                    .await
+                    .ok();
             }
             return Ok(());
         }
@@ -391,48 +402,50 @@ pub async fn start_round(
     // between that eviction and this pop.
     let pop_db_coords = ctx.db.recent_played_coords().await.unwrap_or_default();
     let n_photos = ctx.effective_photos_per_location().await;
-    let mut image_queue: VecDeque<GeoImage> = {
-        let mut st = ctx.state.lock().await;
-        let mut q = VecDeque::new();
-        let limit = st.cached_guesses.len();
-        let mut checked = 0;
-        while q.len() < n && checked < limit {
-            let img = st.cached_guesses.pop_front().expect("bounded by limit");
-            checked += 1;
-            let far_enough = img
-                .lat
-                .zip(img.lon)
-                .map(|(la, lo)| {
-                    crate::sources::min_dist_to_existing(la, lo, &pop_db_coords)
-                        >= crate::sources::MIN_DISTANCE_KM
-                })
-                .unwrap_or(true); // no coords → can't check, accept
-            let enough_photos = img.extra_image_urls.len() + 1 >= n_photos;
-            if !far_enough {
-                warn!(
-                    "GeoGuessr: pop-time dedup: discarded {} (too close to a played location)",
-                    img.country
-                );
-            } else if !enough_photos {
-                warn!(
-                    "GeoGuessr: pop-time dedup: discarded {} ({} photo(s) cached, {} required)",
-                    img.country,
-                    img.extra_image_urls.len() + 1,
-                    n_photos,
-                );
-            } else {
-                q.push_back(img);
+    let mut image_queue: VecDeque<GeoImage> = ctx
+        .state
+        .change(|st| {
+            let mut q = VecDeque::new();
+            let limit = st.cached_guesses.len();
+            let mut checked = 0;
+            while q.len() < n && checked < limit {
+                let img = st.cached_guesses.pop_front().expect("bounded by limit");
+                checked += 1;
+                let far_enough = img
+                    .lat
+                    .zip(img.lon)
+                    .map(|(la, lo)| {
+                        crate::sources::min_dist_to_existing(la, lo, &pop_db_coords)
+                            >= crate::sources::MIN_DISTANCE_KM
+                    })
+                    .unwrap_or(true); // no coords → can't check, accept
+                let enough_photos = img.extra_image_urls.len() + 1 >= n_photos;
+                if !far_enough {
+                    warn!(
+                        "GeoGuessr: pop-time dedup: discarded {} (too close to a played location)",
+                        img.country
+                    );
+                } else if !enough_photos {
+                    warn!(
+                        "GeoGuessr: pop-time dedup: discarded {} ({} photo(s) cached, {} required)",
+                        img.country,
+                        img.extra_image_urls.len() + 1,
+                        n_photos,
+                    );
+                } else {
+                    q.push_back(img);
+                }
             }
-        }
-        if q.len() < n {
-            warn!(
-                "GeoGuessr: round will use {} image(s) instead of {n} after pop-time dedup",
-                q.len()
-            );
-        }
-        st.save(&ctx.state_path).await.ok();
-        q
-    };
+            if q.len() < n {
+                warn!(
+                    "GeoGuessr: round will use {} image(s) instead of {n} after pop-time dedup",
+                    q.len()
+                );
+            }
+            q
+        })
+        .await
+        .unwrap_or_else(|not_saved| not_saved.value);
 
     if image_queue.is_empty() && n > 0 {
         abort_round_no_images(&ctx, &client, round_id, n).await;
@@ -450,34 +463,37 @@ pub async fn start_round(
 
         // Save active round state so a restart can resume.
         {
-            let mut st = ctx.state.lock().await;
-            let dm_state = participants
-                .iter()
-                .map(|uid| {
-                    (
-                        uid.to_string(),
-                        ActiveDmParticipant {
-                            dm_room_id: String::new(),
-                            prompt_event_id: None,
-                            answer_acked: false,
-                        },
-                    )
+            ctx.state
+                .change(|st| {
+                    let dm_state = participants
+                        .iter()
+                        .map(|uid| {
+                            (
+                                uid.to_string(),
+                                ActiveDmParticipant {
+                                    dm_room_id: String::new(),
+                                    prompt_event_id: None,
+                                    answer_acked: false,
+                                },
+                            )
+                        })
+                        .collect();
+                    st.active_round = Some(ActiveRoundState {
+                        round_id,
+                        guess_num,
+                        total_guesses: n_images as u32,
+                        current_image: img.clone(),
+                        remaining_images: image_queue.clone(),
+                        guess_started_at: chrono::Utc::now(),
+                        answer_timeout_secs: answer_timeout_secs_cfg,
+                        dm_participants: dm_state,
+                        round_scores: round_scores_free.clone(),
+                        open: None,
+                        scored: false,
+                    });
                 })
-                .collect();
-            st.active_round = Some(ActiveRoundState {
-                round_id,
-                guess_num,
-                total_guesses: n_images as u32,
-                current_image: img.clone(),
-                remaining_images: image_queue.clone(),
-                guess_started_at: chrono::Utc::now(),
-                answer_timeout_secs: answer_timeout_secs_cfg,
-                dm_participants: dm_state,
-                round_scores: round_scores_free.clone(),
-                open: None,
-                scored: false,
-            });
-            st.save(&ctx.state_path).await.ok();
+                .await
+                .ok();
         }
 
         if !first_guess {
@@ -525,18 +541,24 @@ pub async fn start_round(
         let today = chrono::Utc::now()
             .with_timezone(&ctx.zone.tz())
             .date_naive();
-        let mut st = ctx.state.lock().await;
-        st.mark_slot_played(&slot, today);
-        st.save(&ctx.state_path).await.ok();
+        ctx.state
+            .change(|st| {
+                st.mark_slot_played(&slot, today);
+            })
+            .await
+            .ok();
     }
 
     post_round_summary_free_guess(&ctx, &client, &room, round_id, n_images, &round_scores_free)
         .await;
 
     {
-        let mut st = ctx.state.lock().await;
-        st.active_round = None;
-        st.save(&ctx.state_path).await.ok();
+        ctx.state
+            .change(|st| {
+                st.active_round = None;
+            })
+            .await
+            .ok();
     }
 
     Ok(())
@@ -568,9 +590,12 @@ async fn abort_round_no_images(ctx: &BotContext, client: &Client, round_id: i64,
     }
     ctx.db.finish_round(round_id).await.ok();
     {
-        let mut st = ctx.state.lock().await;
-        st.active_round = None;
-        st.save(&ctx.state_path).await.ok();
+        ctx.state
+            .change(|st| {
+                st.active_round = None;
+            })
+            .await
+            .ok();
     }
     // Start on the next round's locations now, not at its start.
     let ctx2 = ctx.clone();
@@ -780,11 +805,7 @@ async fn open_free_guess(
                 for uid in participants {
                     let lang = ctx
                         .state
-                        .lock()
-                        .await
-                        .user_langs
-                        .get(uid.as_str())
-                        .cloned()
+                        .read(|st| st.user_langs.get(uid.as_str()).cloned())
                         .unwrap_or_else(|| "en".to_owned());
                     let token = crate::web::generate_token();
                     store.tokens.insert(
@@ -826,12 +847,11 @@ async fn open_free_guess(
         } else {
             // No web server configured: post a geo-picker browsing link per participant
             // so they can see the map in their own language and use !guess to submit.
-            let st = ctx.state.lock().await;
+            let langs = ctx.state.read(|st| st.user_langs.clone());
             let line = participants
                 .iter()
                 .map(|uid| {
-                    let lang = st
-                        .user_langs
+                    let lang = langs
                         .get(uid.as_str())
                         .cloned()
                         .unwrap_or_else(|| "en".to_owned());
@@ -843,7 +863,6 @@ async fn open_free_guess(
                 })
                 .collect::<Vec<_>>()
                 .join("  ·  ");
-            drop(st);
             send::post(room, &outgoing::markup(&line), &SendKey::fresh())
                 .await
                 .ok();
@@ -884,25 +903,27 @@ async fn open_free_guess(
     // The open guess goes to the state file before any submission can arrive:
     // a restart from here on carries on with this prompt, these links and the
     // guesses received (resume_free_guess) instead of posting the image again.
-    {
-        let mut st = ctx.state.lock().await;
-        if let Some(ar) = st.active_round.as_mut() {
-            ar.open = Some(OpenGuess {
-                guess_id,
-                prompt_event_id: q_event_id.to_string(),
-                opened_at,
-                web_tokens: web_token_map
-                    .iter()
-                    .map(|(uid, tok)| (uid.to_string(), tok.clone()))
-                    .collect(),
-                links_event_id: links_event_id.map(|e| e.to_string()),
-                guesses: HashMap::new(),
-            });
-            ar.scored = false;
-            if let Err(e) = st.save(&ctx.state_path).await {
-                warn!("GeoGuessr guess {guess_num}/{n_total}: could not save the open guess: {e}");
+    if let Err(e) = ctx
+        .state
+        .change(|st| {
+            if let Some(ar) = st.active_round.as_mut() {
+                ar.open = Some(OpenGuess {
+                    guess_id,
+                    prompt_event_id: q_event_id.to_string(),
+                    opened_at,
+                    web_tokens: web_token_map
+                        .iter()
+                        .map(|(uid, tok)| (uid.to_string(), tok.clone()))
+                        .collect(),
+                    links_event_id: links_event_id.map(|e| e.to_string()),
+                    guesses: HashMap::new(),
+                });
+                ar.scored = false;
             }
-        }
+        })
+        .await
+    {
+        warn!("GeoGuessr guess {guess_num}/{n_total}: could not save the open guess: {e}");
     }
 
     // Register active game.
@@ -1061,7 +1082,7 @@ pub(crate) async fn restore_web_links(
     if ctx.web_public_url.is_none() || open.web_tokens.is_empty() {
         return false;
     }
-    let langs = ctx.state.lock().await.user_langs.clone();
+    let langs = ctx.state.read(|st| st.user_langs.clone());
     let mut store = ctx.web_tokens.lock().await;
     for (uid, token) in &open.web_tokens {
         let Ok(user_id) = uid.parse::<OwnedUserId>() else {
@@ -1330,18 +1351,18 @@ async fn run_free_guess(
 
     // The guess is in the database and the round scores carry it: from here on a
     // restart moves on to the next image instead of playing this one again.
-    {
-        let mut st = ctx.state.lock().await;
-        if let Some(ar) = st.active_round.as_mut() {
-            ar.open = None;
-            ar.scored = true;
-            ar.round_scores = round_scores.clone();
-            if let Err(e) = st.save(&ctx.state_path).await {
-                warn!(
-                    "GeoGuessr guess {guess_num}/{n_total}: could not save the scored guess: {e}"
-                );
+    if let Err(e) = ctx
+        .state
+        .change(|st| {
+            if let Some(ar) = st.active_round.as_mut() {
+                ar.open = None;
+                ar.scored = true;
+                ar.round_scores = round_scores.clone();
             }
-        }
+        })
+        .await
+    {
+        warn!("GeoGuessr guess {guess_num}/{n_total}: could not save the scored guess: {e}");
     }
 
     // Duels of this image: every guess against every other, misses lose.
@@ -2428,8 +2449,8 @@ async fn fill_cache(ctx: &BotContext, target: usize) {
     // Evict cached images that are now within MIN_DISTANCE_KM of a played location.
     // This prevents a location cached before a nearby round was played from
     // appearing again in a subsequent round.
-    {
-        let mut st = ctx.state.lock().await;
+    ctx.state
+        .change(|st| {
         let before = st.cached_guesses.len();
         st.cached_guesses.retain(|img| match img.lat.zip(img.lon) {
             None => true,
@@ -2455,10 +2476,9 @@ async fn fill_cache(ctx: &BotContext, target: usize) {
                 "GeoGuessr: evicted {unconfirmed} cached Mapillary image(s) without a confirmed position"
             );
         }
-        if too_close + unconfirmed > 0 {
-            st.save(&ctx.state_path).await.ok();
-        }
-    }
+        })
+        .await
+        .ok();
 
     // Only count cache entries that actually satisfy the *current*
     // photos-per-location requirement. An entry with too few photos will be
@@ -2469,15 +2489,14 @@ async fn fill_cache(ctx: &BotContext, target: usize) {
     // would think it had enough and stop fetching: permanently starving
     // every future round of usable images.
     let n_photos_needed = ctx.effective_photos_per_location().await;
-    let (current, total_cached) = {
-        let st = ctx.state.lock().await;
+    let (current, total_cached) = ctx.state.read(|st| {
         let usable = st
             .cached_guesses
             .iter()
             .filter(|img| img.extra_image_urls.len() + 1 >= n_photos_needed)
             .count();
         (usable, st.cached_guesses.len())
-    };
+    });
     let needed = target.saturating_sub(current);
     if needed == 0 {
         return;
@@ -2493,17 +2512,17 @@ async fn fill_cache(ctx: &BotContext, target: usize) {
     // Collect existing coordinates and sequence IDs so each fetch in this
     // batch avoids duplicating locations already in the cache, fetched
     // earlier in the same batch, or played in recent rounds.
-    let (mut existing_coords, mut existing_seqs): (Vec<(f64, f64)>, Vec<Option<String>>) = {
-        let st = ctx.state.lock().await;
-        st.cached_guesses
-            .iter()
-            .map(|img| {
-                let coord = img.lat.zip(img.lon);
-                (coord, img.sequence.clone())
-            })
-            .filter_map(|(coord, seq)| coord.map(|c| (c, seq)))
-            .unzip()
-    };
+    let (mut existing_coords, mut existing_seqs): (Vec<(f64, f64)>, Vec<Option<String>>) =
+        ctx.state.read(|st| {
+            st.cached_guesses
+                .iter()
+                .map(|img| {
+                    let coord = img.lat.zip(img.lon);
+                    (coord, img.sequence.clone())
+                })
+                .filter_map(|(coord, seq)| coord.map(|c| (c, seq)))
+                .unzip()
+        });
     // Merge in DB coords (deduplicating against cache coords already included).
     for coord in db_coords {
         if !existing_coords.contains(&coord) {
@@ -2530,10 +2549,11 @@ async fn fill_cache(ctx: &BotContext, target: usize) {
     let skip_countries: HashSet<String> = {
         let mut freq: HashMap<String, u32> =
             ctx.db.recent_country_counts().await.unwrap_or_default();
-        let st = ctx.state.lock().await;
-        for img in &st.cached_guesses {
-            *freq.entry(img.country.clone()).or_insert(0) += 1;
-        }
+        ctx.state.read(|st| {
+            for img in &st.cached_guesses {
+                *freq.entry(img.country.clone()).or_insert(0) += 1;
+            }
+        });
         freq.into_iter()
             .filter(|(_, n)| *n >= 3)
             .map(|(k, _)| k)
@@ -2600,9 +2620,12 @@ async fn fill_cache(ctx: &BotContext, target: usize) {
                     existing_coords.push(coord);
                     existing_seqs.push(img.sequence.clone());
                 }
-                let mut st = ctx.state.lock().await;
-                st.cached_guesses.push_back(img);
-                st.save(&ctx.state_path).await.ok();
+                ctx.state
+                    .change(|st| {
+                        st.cached_guesses.push_back(img);
+                    })
+                    .await
+                    .ok();
             }
             Err(e) => warn!("GeoGuessr: prefetch failed ({source}): {e}"),
         }
@@ -2663,34 +2686,37 @@ pub async fn resume_active_round(ctx: BotContext, client: Client, ar: ActiveRoun
         let guess_num = ar.guess_num + (ar.remaining_images.len() - image_queue.len()) as u32;
 
         {
-            let mut st = ctx.state.lock().await;
-            let dm_state = participants
-                .iter()
-                .map(|uid| {
-                    (
-                        uid.to_string(),
-                        ActiveDmParticipant {
-                            dm_room_id: String::new(),
-                            prompt_event_id: None,
-                            answer_acked: false,
-                        },
-                    )
+            ctx.state
+                .change(|st| {
+                    let dm_state = participants
+                        .iter()
+                        .map(|uid| {
+                            (
+                                uid.to_string(),
+                                ActiveDmParticipant {
+                                    dm_room_id: String::new(),
+                                    prompt_event_id: None,
+                                    answer_acked: false,
+                                },
+                            )
+                        })
+                        .collect();
+                    st.active_round = Some(ActiveRoundState {
+                        round_id: ar.round_id,
+                        guess_num,
+                        total_guesses: ar.total_guesses,
+                        current_image: img.clone(),
+                        remaining_images: image_queue.clone(),
+                        guess_started_at: chrono::Utc::now(),
+                        answer_timeout_secs: ar.answer_timeout_secs,
+                        dm_participants: dm_state,
+                        round_scores: round_scores_free.clone(),
+                        open: None,
+                        scored: false,
+                    });
                 })
-                .collect();
-            st.active_round = Some(ActiveRoundState {
-                round_id: ar.round_id,
-                guess_num,
-                total_guesses: ar.total_guesses,
-                current_image: img.clone(),
-                remaining_images: image_queue.clone(),
-                guess_started_at: chrono::Utc::now(),
-                answer_timeout_secs: ar.answer_timeout_secs,
-                dm_participants: dm_state,
-                round_scores: round_scores_free.clone(),
-                open: None,
-                scored: false,
-            });
-            st.save(&ctx.state_path).await.ok();
+                .await
+                .ok();
         }
 
         tokio::time::sleep(tokio::time::Duration::from_secs(
@@ -2734,9 +2760,12 @@ pub async fn resume_active_round(ctx: BotContext, client: Client, ar: ActiveRoun
     .await;
 
     {
-        let mut st = ctx.state.lock().await;
-        st.active_round = None;
-        st.save(&ctx.state_path).await.ok();
+        ctx.state
+            .change(|st| {
+                st.active_round = None;
+            })
+            .await
+            .ok();
     }
     *ctx.round_abort.lock().await = None;
 }
@@ -2756,9 +2785,7 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
         Some(r) => r,
         None => {
             warn!("resume_pending_join: room {} not joined", ctx.room_id);
-            let mut st = ctx.state.lock().await;
-            st.pending_join = None;
-            st.save(&ctx.state_path).await.ok();
+            ctx.state.change(|st| st.pending_join = None).await.ok();
             return;
         }
     };
@@ -2768,9 +2795,7 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
         Ok(id) => id,
         Err(e) => {
             warn!("resume_pending_join: invalid event_id: {e}");
-            let mut st = ctx.state.lock().await;
-            st.pending_join = None;
-            st.save(&ctx.state_path).await.ok();
+            ctx.state.change(|st| st.pending_join = None).await.ok();
             return;
         }
     };
@@ -2794,9 +2819,12 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
 
     // Clear pending_join.
     {
-        let mut st = ctx.state.lock().await;
-        st.pending_join = None;
-        st.save(&ctx.state_path).await.ok();
+        ctx.state
+            .change(|st| {
+                st.pending_join = None;
+            })
+            .await
+            .ok();
     }
 
     let n = ctx.effective_guesses_per_round().await;
@@ -2815,9 +2843,12 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
             let today = chrono::Utc::now()
                 .with_timezone(&ctx.zone.tz())
                 .date_naive();
-            let mut st = ctx.state.lock().await;
-            st.mark_slot_played(slot, today);
-            st.save(&ctx.state_path).await.ok();
+            ctx.state
+                .change(|st| {
+                    st.mark_slot_played(slot, today);
+                })
+                .await
+                .ok();
         }
         return;
     }
@@ -2864,8 +2895,9 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
     // Pre-collect all images into a queue (mirrors start_round) so that
     // active_round state can be persisted before each guess, making the
     // play phase of a resumed-join-round also crash-safe.
-    let mut image_queue: VecDeque<GeoImage> = {
-        let mut st = ctx.state.lock().await;
+    let mut image_queue: VecDeque<GeoImage> = ctx
+        .state
+        .change(|st| {
         let mut q = VecDeque::new();
         while q.len() < n {
             match st.cached_guesses.pop_front() {
@@ -2888,9 +2920,10 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
                 }
             }
         }
-        st.save(&ctx.state_path).await.ok();
         q
-    };
+        })
+        .await
+        .unwrap_or_else(|not_saved| not_saved.value);
 
     if image_queue.is_empty() && n > 0 {
         abort_round_no_images(&ctx, &client, round_id, n).await;
@@ -2908,34 +2941,37 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
         // Persist active_round before starting the guess so a second restart
         // during the play phase can resume via resume_active_round.
         {
-            let mut st = ctx.state.lock().await;
-            let dm_state = sorted_participants
-                .iter()
-                .map(|uid| {
-                    (
-                        uid.to_string(),
-                        ActiveDmParticipant {
-                            dm_room_id: String::new(),
-                            prompt_event_id: None,
-                            answer_acked: false,
-                        },
-                    )
+            ctx.state
+                .change(|st| {
+                    let dm_state = sorted_participants
+                        .iter()
+                        .map(|uid| {
+                            (
+                                uid.to_string(),
+                                ActiveDmParticipant {
+                                    dm_room_id: String::new(),
+                                    prompt_event_id: None,
+                                    answer_acked: false,
+                                },
+                            )
+                        })
+                        .collect();
+                    st.active_round = Some(ActiveRoundState {
+                        round_id,
+                        guess_num,
+                        total_guesses: total as u32,
+                        current_image: img.clone(),
+                        remaining_images: image_queue.clone(),
+                        guess_started_at: chrono::Utc::now(),
+                        answer_timeout_secs: pj.answer_timeout_secs,
+                        dm_participants: dm_state,
+                        round_scores: round_scores_free.clone(),
+                        open: None,
+                        scored: false,
+                    });
                 })
-                .collect();
-            st.active_round = Some(ActiveRoundState {
-                round_id,
-                guess_num,
-                total_guesses: total as u32,
-                current_image: img.clone(),
-                remaining_images: image_queue.clone(),
-                guess_started_at: chrono::Utc::now(),
-                answer_timeout_secs: pj.answer_timeout_secs,
-                dm_participants: dm_state,
-                round_scores: round_scores_free.clone(),
-                open: None,
-                scored: false,
-            });
-            st.save(&ctx.state_path).await.ok();
+                .await
+                .ok();
         }
 
         if !first_guess {
@@ -2973,15 +3009,18 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
     // Clear active_round (round is complete) and record last-game date in
     // one atomic save so no intermediate state can trigger a spurious resume.
     {
-        let mut st = ctx.state.lock().await;
-        st.active_round = None;
-        if let Some(slot) = &pj.slot {
-            let today = chrono::Utc::now()
-                .with_timezone(&ctx.zone.tz())
-                .date_naive();
-            st.mark_slot_played(slot, today);
-        }
-        st.save(&ctx.state_path).await.ok();
+        ctx.state
+            .change(|st| {
+                st.active_round = None;
+                if let Some(slot) = &pj.slot {
+                    let today = chrono::Utc::now()
+                        .with_timezone(&ctx.zone.tz())
+                        .date_naive();
+                    st.mark_slot_played(slot, today);
+                }
+            })
+            .await
+            .ok();
     }
 
     post_round_summary_free_guess(&ctx, &client, &room, round_id, total, &round_scores_free).await;
