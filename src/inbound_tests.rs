@@ -1007,3 +1007,29 @@ async fn the_join_message_not_read_back_leaves_the_round_as_it_was() {
         .await;
     assert_eq!(read_back(&geo, &[BOB]).await, [BOB]);
 }
+
+#[tokio::test]
+async fn the_join_message_read_back_only_in_part_adds_nobody() {
+    use mxbot_common::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    // page 2 is refused
+    let geo = geo_bot().await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .and(matchers::query_param("from", "page-2"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({"errcode": "M_FORBIDDEN", "error": "no"})),
+        )
+        .with_priority(1)
+        .mount(geo.server.server().server())
+        .await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chunk": [join_tap(ALICE, "🇩🇪", 5_000)], "next_batch": "page-2",
+        })))
+        .with_priority(2)
+        .mount(geo.server.server().server())
+        .await;
+    assert_eq!(read_back(&geo, &[BOB]).await, [BOB]);
+}

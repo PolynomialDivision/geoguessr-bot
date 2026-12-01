@@ -314,15 +314,7 @@ pub async fn start_round(
         };
 
         // … and also reconcile with the server in case we missed any reactions.
-        let bot_uid = client.user_id().map(|u| u.to_owned());
-        reconcile_join_reactions(
-            &client,
-            &room,
-            &join_event_id,
-            bot_uid.as_deref(),
-            &mut participants,
-        )
-        .await;
+        join_reactions_into(&room, &join_event_id, &mut participants).await;
 
         // Clear pending_join: join window is over.
         {
@@ -2045,72 +2037,28 @@ pub fn lang_label(code: &str) -> &'static str {
 }
 
 /// Adds who reacted to the join message `join_event_id` with a flag, as the server has it, to
-/// `participants` (reactions the bot missed while it was away or between syncs).
+/// `participants` (reactions the bot missed while it was away or between syncs). Not read whole:
+/// nothing added.
 pub(crate) async fn join_reactions_into(
     room: &Room,
     join_event_id: &OwnedEventId,
     participants: &mut HashSet<OwnedUserId>,
 ) {
-    let client = room.client();
-    let bot_uid = client.user_id().map(|u| u.to_owned());
-    reconcile_join_reactions(
-        &client,
-        room,
-        join_event_id,
-        bot_uid.as_deref(),
-        participants,
-    )
-    .await;
-}
-
-async fn reconcile_join_reactions(
-    client: &Client,
-    room: &Room,
-    join_event_id: &OwnedEventId,
-    bot_user_id: Option<&matrix_sdk::ruma::UserId>,
-    participants: &mut HashSet<OwnedUserId>,
-) {
-    use matrix_sdk::ruma::{
-        api::client::relations::get_relating_events_with_rel_type_and_event_type::v1 as api,
-        events::{relation::RelationType, AnyMessageLikeEvent, TimelineEventType},
-    };
-
-    let mut from: Option<String> = None;
-    loop {
-        let mut req = api::Request::new(
-            room.room_id().to_owned(),
-            join_event_id.clone(),
-            RelationType::Annotation,
-            TimelineEventType::from("m.reaction"),
-        );
-        req.from = from.clone();
-        match client.send(req).await {
-            Ok(resp) => {
-                for raw in &resp.chunk {
-                    let Ok(AnyMessageLikeEvent::Reaction(ev)) = raw.deserialize() else {
-                        continue;
-                    };
-                    let Some(orig) = ev.as_original() else {
-                        continue;
-                    };
-                    if bot_user_id.map(|b| b == orig.sender).unwrap_or(false) {
-                        continue;
-                    }
-                    if flag_to_lang(&orig.content.relates_to.key).is_some() {
-                        participants.insert(orig.sender.clone());
-                    }
-                }
-                match resp.next_batch {
-                    Some(t) => from = Some(t),
-                    None => break,
-                }
-            }
-            Err(e) => {
-                warn!("reconcile_join_reactions failed: {e}");
-                break;
-            }
+    let collected = match mxbot_common::reaction::collect(room, join_event_id).await {
+        Ok(collected) => collected,
+        Err(e) => {
+            warn!("The join message's reactions were not read back: {e}");
+            return;
         }
-    }
+    };
+    participants.extend(
+        collected
+            .taps
+            .into_iter()
+            .filter(|tap| Some(&tap.sender) != collected.own.as_ref())
+            .filter(|tap| flag_to_lang(&tap.key).is_some())
+            .map(|tap| tap.sender),
+    );
 }
 
 // ── Image upload ──────────────────────────────────────────────────────────────
@@ -2820,21 +2768,13 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
     };
 
     // Re-read reactions from the join message to rebuild the participant set.
-    let bot_uid = client.user_id().map(|u| u.to_owned());
     // Start from in-memory participants captured since the restart.
     let mut participants: HashSet<OwnedUserId> = {
         let mut js = ctx.join_state.lock().await;
         js.message_event_id = None;
         std::mem::take(&mut js.participants)
     };
-    reconcile_join_reactions(
-        &client,
-        &room,
-        &join_event_id,
-        bot_uid.as_deref(),
-        &mut participants,
-    )
-    .await;
+    join_reactions_into(&room, &join_event_id, &mut participants).await;
 
     // Clear pending_join.
     {
