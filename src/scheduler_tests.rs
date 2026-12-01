@@ -222,3 +222,93 @@ async fn a_join_time_in_the_spring_gap_goes_out_at_three_once() {
         ["once reminder=Some(10800) timeout=None guesses=None"]
     );
 }
+
+/// `state.json` as the image before this one leaves it, every field set (written by its
+/// `State::save`): an image in the cache, today's 13:00 game played, a join phase and a round
+/// of an earlier game interrupted, a one-time game at 15:00, a language and the overrides.
+fn every_field() -> Value {
+    let image = json!({
+        "country": "Germany", "region": "Europe", "city": "Munich",
+        "image_url": "https://images.example.org/1.jpg", "source": "mapillary",
+        "attribution": "© someone", "lat": 48.1351, "lon": 11.582,
+        "sequence": "seq-1", "extra_image_urls": ["https://images.example.org/2.jpg"],
+        "position_confirmed": true
+    });
+    json!({
+        "cached_guesses": [image],
+        "created_at": "2026-05-01T08:00:00Z",
+        "last_game_dates": {"13:00": "2026-12-01"},
+        "pending_join": {
+            "event_id": "$join", "join_emoji": "🌍", "slot": "13:00",
+            "game_at_utc": "2026-12-01T12:00:00Z", "answer_timeout_secs": 120
+        },
+        "scheduled_once": [{
+            "game_time": "15:00", "date": "2026-12-01", "reminder_before_secs": 600,
+            "answer_timeout_secs": 90, "guesses_per_round": 3
+        }],
+        "user_langs": {"@alice:example.org": "de"},
+        "schedule_overrides": {
+            "guesses_per_round": 4, "answer_timeout_secs": 100, "photos_per_location": 2
+        },
+        "active_round": {
+            "round_id": 7, "guess_num": 2, "total_guesses": 3,
+            "current_image": image, "remaining_images": [image],
+            "guess_started_at": "2026-12-01T12:05:00Z", "answer_timeout_secs": 120,
+            "dm_participants": {"@bob:example.org": {
+                "dm_room_id": "!dm-bob:example.org", "prompt_event_id": "$dm-prompt",
+                "answer_acked": true
+            }},
+            "round_scores": {"@alice:example.org": 4200},
+            "open": {
+                "guess_id": 12, "prompt_event_id": "$prompt", "opened_at": "2026-12-01T12:05:00Z",
+                "web_tokens": {"@alice:example.org": "tok-alice"},
+                "links_event_id": "$links",
+                "guesses": {"@alice:example.org": {
+                    "text": "48.1000,11.5000", "lat": 48.1, "lon": 11.5,
+                    "submitted_at": "2026-12-01T12:06:00Z"
+                }}
+            },
+            "scored": true
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
+    let before = every_field();
+    // every field is one the image before knows
+    let parsed: State = serde_json::from_value(before.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), before);
+
+    let geo = with_state(before.clone()).await;
+    let started = Started::default();
+    let mut scheduler = Scheduler::new(geo.ctx.clone(), started.clone());
+    // today's daily game was played; the one-time game's join message at 14:50
+    scheduler.round(utc("2026-12-01T13:00:00Z")).await;
+    assert!(started.games().is_empty());
+    scheduler.round(utc("2026-12-01T13:50:00Z")).await;
+    assert_eq!(
+        started.games(),
+        ["once reminder=Some(600) timeout=Some(90) guesses=Some(3)"]
+    );
+    restart(&geo).await;
+    let mut restarted = Scheduler::new(geo.ctx.clone(), started.clone());
+    restarted.round(utc("2026-12-01T13:51:00Z")).await;
+    restarted.round(utc("2026-12-01T20:00:00Z")).await;
+    assert_eq!(started.games().len(), 1, "nothing twice");
+
+    // what the scheduler did not touch stays as it was
+    let saved = file(&geo);
+    assert_eq!(saved["scheduled_once"], json!([]));
+    for key in [
+        "cached_guesses",
+        "created_at",
+        "last_game_dates",
+        "pending_join",
+        "user_langs",
+        "schedule_overrides",
+        "active_round",
+    ] {
+        assert_eq!(saved[key], before[key], "{key}");
+    }
+}
