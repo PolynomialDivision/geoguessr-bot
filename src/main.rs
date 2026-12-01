@@ -369,6 +369,8 @@ fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
     let (on_commands, reactions) = (ctx.clone(), ctx.clone());
     bot.inbound()
         .rooms(Rooms::only([ctx.room_id.clone()]))
+        // from an admin's direct chat only their commands: a flag there joins nothing
+        .console_commands_only()
         // a player's events in order; players do not wait for each other's place lookups
         .lanes(Lanes::by(|event| {
             format!("{} {}", event.room.room_id(), event.sender)
@@ -454,10 +456,6 @@ async fn free_guess(ctx: &BotContext, event: &Event, query: String) {
 }
 
 async fn on_reaction(ctx: &BotContext, event: &Event, reaction: &Reaction) {
-    // An admin's tap in their direct chat joins nothing.
-    if event.console {
-        return;
-    }
     // Check if this is a reaction to the join-phase message.
     let is_join_msg = {
         let js = ctx.join_state.lock().await;
