@@ -92,7 +92,7 @@ impl<S: Start> Scheduler<S> {
 
     /// The scheduler reporting its rounds to `alive` for the status file: a game started → ok,
     /// a slot without one → idle; the next join message as the next due.
-    fn reporting(ctx: BotContext, start: S, alive: Alive) -> Self {
+    pub(crate) fn reporting(ctx: BotContext, start: S, alive: Alive) -> Self {
         Self::build(ctx, start, Some(alive))
     }
 

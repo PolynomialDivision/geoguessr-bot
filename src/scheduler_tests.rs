@@ -314,3 +314,38 @@ async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
         assert_eq!(saved[key], before[key], "{key}");
     }
 }
+
+/// With two game times the status file shows the earliest join message still to come (or one
+/// waiting to be tried again), whichever of the two is listed last.
+#[tokio::test]
+async fn with_two_game_times_the_status_shows_the_earliest_join_to_come() {
+    let geo = with_state(json!({"last_game_dates": {}})).await;
+    let mut config: crate::config::Config =
+        toml::from_str(include_str!("../tests/deployed.config.toml")).unwrap();
+    config.web = None;
+    // joins at 08:00 and 14:00 UTC (four hours before, Berlin in winter)
+    config.schedule.game_times = vec![
+        mxbot_common::config::TimeOfDay::new(13, 0),
+        mxbot_common::config::TimeOfDay::new(19, 0),
+    ];
+    let ctx = crate::BotContext {
+        config: Arc::new(config),
+        ..geo.ctx.clone()
+    };
+    let name = "games under test: two game times";
+    let alive = mxbot_common::supervise::report(name);
+    let mut scheduler = Scheduler::reporting(ctx, Started::default(), alive);
+    let next_due = || {
+        mxbot_common::supervise::snapshot()
+            .into_iter()
+            .find(|task| task.name == name)
+            .and_then(|task| task.next_due)
+            .map(DateTime::<Utc>::from)
+    };
+    scheduler.round(utc("2026-12-01T07:00:00Z")).await;
+    assert_eq!(next_due(), Some(utc("2026-12-01T08:00:00Z")));
+    // 13:00's join is out: 19:00's is next, then 13:00's of tomorrow
+    scheduler.round(utc("2026-12-01T08:00:00Z")).await;
+    scheduler.round(utc("2026-12-01T09:00:00Z")).await;
+    assert_eq!(next_due(), Some(utc("2026-12-01T14:00:00Z")));
+}
