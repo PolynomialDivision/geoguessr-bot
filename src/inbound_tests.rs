@@ -278,6 +278,61 @@ async fn what_the_bot_answers_and_what_not() {
 }
 
 #[tokio::test]
+async fn from_the_admins_chat_only_their_commands_count() {
+    let geo = geo_bot().await;
+    let admin = from(ADMIN_DM, ADMIN);
+    geo.deliver(
+        ADMIN_DM,
+        vec![
+            // a flag on the join message and text without `!`: nobody joins, nothing said
+            admin
+                .reaction(event_id!("$join"), "🇩🇪")
+                .event_id(event_id!("$dm-flag"))
+                .into_raw_sync(),
+            admin
+                .text_msg("guess paris")
+                .event_id(event_id!("$dm-text"))
+                .into_raw_sync(),
+            admin
+                .text_msg("* !help")
+                .edit(
+                    event_id!("$dm-text"),
+                    RoomMessageEventContentWithoutRelation::text_plain("!help"),
+                )
+                .event_id(event_id!("$dm-edit"))
+                .into_raw_sync(),
+            // their commands are answered there
+            admin
+                .text_msg("!scores")
+                .event_id(event_id!("$dm-scores"))
+                .into_raw_sync(),
+        ],
+    )
+    .await;
+    assert_eq!(geo.joined().await, (vec![], vec![]));
+    assert_eq!(
+        geo.sent().await,
+        [line(
+            ADMIN_DM,
+            "🤷 No scores yet. No games have been played.",
+            "-"
+        )]
+    );
+    let before = geo.server.sent().await.len();
+    geo.deliver(
+        ADMIN_DM,
+        vec![admin
+            .text_msg("!admin status")
+            .event_id(event_id!("$dm-console"))
+            .into_raw_sync()],
+    )
+    .await;
+    let console: Vec<_> = geo.server.sent().await.split_off(before);
+    assert_eq!(console.len(), 1);
+    assert!(console[0].first_line().starts_with("🤖"), "{console:?}");
+}
+
+#[tokio::test]
 async fn a_flag_on_the_join_message_joins_and_sets_the_language() {
     let geo = geo_bot().await;
     let own = geo.bot.user_id.to_string();
