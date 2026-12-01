@@ -942,3 +942,68 @@ async fn the_image_cache_is_topped_up_at_the_start_and_then_every_hour() {
     task.abort();
     assert_eq!(unconfirmed(&geo.ctx).await, 1, "not again before an hour");
 }
+
+/// A reaction on the join message `$join` as the server has it.
+fn join_tap(sender: &str, key: &str, ts: u64) -> serde_json::Value {
+    serde_json::json!({
+        "type": "m.reaction", "event_id": format!("$tap-{ts}"), "sender": sender,
+        "origin_server_ts": ts, "room_id": GAME,
+        "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$join", "key": key}},
+    })
+}
+
+/// Who is in the coming round after the join message was read back, sorted.
+async fn read_back(geo: &Geo, already: &[&str]) -> Vec<String> {
+    let game = geo.bot.client.get_room(room(GAME)).unwrap();
+    let mut participants: HashSet<OwnedUserId> =
+        already.iter().map(|u| UserId::parse(*u).unwrap()).collect();
+    game::join_reactions_into(&game, &event_id!("$join").to_owned(), &mut participants).await;
+    let mut players: Vec<String> = participants.iter().map(ToString::to_string).collect();
+    players.sort();
+    players
+}
+
+#[tokio::test]
+async fn the_flags_on_the_join_message_the_bot_missed_join_the_round() {
+    use mxbot_common::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    let geo = geo_bot().await;
+    let own = geo.bot.client.user_id().unwrap().to_string();
+    // newest first, in two pages: Bob's 👍 is no flag, the bot's own buttons count for nobody
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .and(matchers::query_param("from", "page-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chunk": [join_tap(CAROL, "🇫🇷", 3_000), join_tap(BOB, "👍", 2_000)],
+        })))
+        .with_priority(1)
+        .mount(geo.server.server().server())
+        .await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chunk": [join_tap(ALICE, "🇩🇪", 5_000), join_tap(&own, "🇬🇧", 4_000)],
+            "next_batch": "page-2",
+        })))
+        .with_priority(2)
+        .mount(geo.server.server().server())
+        .await;
+    assert_eq!(
+        read_back(&geo, &["@dave:example.org"]).await,
+        [ALICE, CAROL, "@dave:example.org"]
+    );
+}
+
+#[tokio::test]
+async fn the_join_message_not_read_back_leaves_the_round_as_it_was() {
+    use mxbot_common::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    let geo = geo_bot().await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({"errcode": "M_FORBIDDEN", "error": "no"})),
+        )
+        .mount(geo.server.server().server())
+        .await;
+    assert_eq!(read_back(&geo, &[BOB]).await, [BOB]);
+}

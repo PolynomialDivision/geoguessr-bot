@@ -2044,6 +2044,25 @@ pub fn lang_label(code: &str) -> &'static str {
     }
 }
 
+/// Adds who reacted to the join message `join_event_id` with a flag, as the server has it, to
+/// `participants` (reactions the bot missed while it was away or between syncs).
+pub(crate) async fn join_reactions_into(
+    room: &Room,
+    join_event_id: &OwnedEventId,
+    participants: &mut HashSet<OwnedUserId>,
+) {
+    let client = room.client();
+    let bot_uid = client.user_id().map(|u| u.to_owned());
+    reconcile_join_reactions(
+        &client,
+        room,
+        join_event_id,
+        bot_uid.as_deref(),
+        participants,
+    )
+    .await;
+}
+
 async fn reconcile_join_reactions(
     client: &Client,
     room: &Room,
