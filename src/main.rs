@@ -284,7 +284,7 @@ async fn main() -> Result<()> {
     bot.initial_sync().await;
     info!("Initial sync complete");
 
-    tokio::spawn(refill_loop(ctx.clone()));
+    supervise("image refill", refill_loop(ctx.clone()));
 
     // Resume a pending join phase that was interrupted by a restart.
     {
