@@ -19,7 +19,7 @@ use std::{
 use anyhow::{bail, Result};
 use rand::{seq::SliceRandom, Rng as _};
 use serde::Deserialize;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::{diversity::DiversityTracker, haversine_km, min_dist_to_existing, MIN_DISTANCE_KM};
 
@@ -341,16 +341,27 @@ pub async fn fetch(
             }
             Ok(None) => n_quality_rejected += 1, // quality filter rejected all candidates
             Err(e) => {
-                match classify_seed_failure(&e.to_string()) {
-                    SeedFailureCategory::TooDense => n_too_dense += 1,
-                    SeedFailureCategory::NoImages => n_no_images += 1,
-                    SeedFailureCategory::Deduped => n_deduped += 1,
-                    SeedFailureCategory::Unconfirmed => n_unconfirmed += 1,
-                    SeedFailureCategory::TooFewPhotos => n_too_few_photos += 1,
-                    SeedFailureCategory::Other => n_other_failures += 1,
-                }
-                warn!(
-                    "Mapillary: seed {}, {} failed: {e}",
+                // A seed that yields nothing is the usual case (most do not), counted in the
+                // summary below; only a failure of another kind (the API, the network) is
+                // worth a line of its own. One WARN per seed was some 60 lines every hour.
+                let expected = match classify_seed_failure(&e.to_string()) {
+                    SeedFailureCategory::TooDense => &mut n_too_dense,
+                    SeedFailureCategory::NoImages => &mut n_no_images,
+                    SeedFailureCategory::Deduped => &mut n_deduped,
+                    SeedFailureCategory::Unconfirmed => &mut n_unconfirmed,
+                    SeedFailureCategory::TooFewPhotos => &mut n_too_few_photos,
+                    SeedFailureCategory::Other => {
+                        n_other_failures += 1;
+                        warn!(
+                            "Mapillary: seed {}, {} failed: {e}",
+                            seed.city, seed.country.name
+                        );
+                        continue;
+                    }
+                };
+                *expected += 1;
+                debug!(
+                    "Mapillary: seed {}, {} gave no image: {e}",
                     seed.city, seed.country.name
                 );
             }
@@ -362,7 +373,7 @@ pub async fn fetch(
          ({n_quality_rejected} quality-rejected, {n_too_dense} too dense for any bbox, \
          {n_no_images} with no images, {n_deduped} fully deduped against history/cache, \
          {n_unconfirmed} without a confirmed position, {n_too_few_photos} with too few photos, \
-         {n_other_failures} other failures, see preceding WARNs for detail)"
+         {n_other_failures} other failures: those are in the preceding WARNs)"
     )
 }
 
