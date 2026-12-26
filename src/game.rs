@@ -519,7 +519,10 @@ pub async fn start_round(
         }
         first_guess = false;
 
-        play_free_guess(
+        // A guess that fails (a message the homeserver did not take, the database) does not
+        // end the round, as in a resumed one: ending here left it open, with no summary, the
+        // points of its other guesses not kept, and resumed at the next start.
+        if let Err(e) = play_free_guess(
             &ctx,
             &client,
             &room,
@@ -531,14 +534,23 @@ pub async fn start_round(
             &participants,
             answer_timeout_secs_cfg,
         )
-        .await?;
+        .await
+        {
+            error!("GeoGuessr round {round_id}: guess {guess_num}/{n_images} failed: {e:#}");
+        }
     }
 
     // ── Finalise round ────────────────────────────────────────────────────────
-    ctx.db.finish_round(round_id).await?;
-    ctx.db
+    if let Err(e) = ctx.db.finish_round(round_id).await {
+        error!("GeoGuessr round {round_id}: could not be closed in the database: {e:#}");
+    }
+    if let Err(e) = ctx
+        .db
         .upsert_round_scores_free_guess(round_id, &round_scores_free)
-        .await?;
+        .await
+    {
+        error!("GeoGuessr round {round_id}: its scores could not be kept: {e:#}");
+    }
 
     // Background refill: placed here so all DB writes for this round (including
     // every start_guess call) are committed before recent_played_coords() is read
