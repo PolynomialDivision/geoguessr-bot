@@ -2104,6 +2104,23 @@ async fn upload_all_images(room: &Room, img: &GeoImage) -> anyhow::Result<Vec<Up
 
 /// Download an image from an HTTP(S) URL and upload it to the Matrix media store.
 async fn upload_http_url(room: &Room, url: &str) -> anyhow::Result<UploadedMedia> {
+    let (mime, data) = fetch_image(url).await?;
+    let (w, h) = image_dimensions(&data);
+    let size = data.len();
+    let source = media::upload(room, &mime, data).await?;
+    Ok(UploadedMedia {
+        source,
+        mime,
+        w,
+        h,
+        size,
+    })
+}
+
+/// The image at `url`: its type and bytes. An error answer is an error: the page of a 403
+/// (the signed link of a cached image has run out) went into the room as the image before,
+/// and the guess could not be played.
+async fn fetch_image(url: &str) -> anyhow::Result<(mime::Mime, Vec<u8>)> {
     let resp = reqwest::Client::builder()
         .user_agent("geoguessr-bot/0.1")
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -2111,7 +2128,8 @@ async fn upload_http_url(room: &Room, url: &str) -> anyhow::Result<UploadedMedia
         .build()?
         .get(url)
         .send()
-        .await?;
+        .await?
+        .error_for_status()?;
     let mime_str = resp
         .headers()
         .get("content-type")
@@ -2123,17 +2141,7 @@ async fn upload_http_url(room: &Room, url: &str) -> anyhow::Result<UploadedMedia
         .trim()
         .to_owned();
     let mime: mime::Mime = mime_str.parse().unwrap_or(mime::IMAGE_JPEG);
-    let data = resp.bytes().await?.to_vec();
-    let (w, h) = image_dimensions(&data);
-    let size = data.len();
-    let source = media::upload(room, &mime, data).await?;
-    Ok(UploadedMedia {
-        source,
-        mime,
-        w,
-        h,
-        size,
-    })
+    Ok((mime, resp.bytes().await?.to_vec()))
 }
 
 async fn upload_image(room: &Room, img: &GeoImage) -> anyhow::Result<UploadedMedia> {
@@ -3016,6 +3024,34 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
 mod tests {
     use super::*;
     use crate::duels::{score_image, standings, Entry};
+
+    /// The signed link of a cached image has run out: the server's 403 page is no image.
+    #[tokio::test]
+    async fn the_error_page_of_an_image_link_is_not_taken_for_the_image() {
+        use mxbot_common::testing::wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(matchers::path("/gone.jpg"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_raw("<html>URL signature expired</html>", "text/html"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(matchers::path("/there.png"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(b"\x89PNG...".to_vec(), "image/png; q=1"),
+            )
+            .mount(&server)
+            .await;
+        let error = fetch_image(&format!("{}/gone.jpg", server.uri()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("403"), "{error}");
+        let (mime, data) = fetch_image(&format!("{}/there.png", server.uri()))
+            .await
+            .unwrap();
+        assert_eq!((mime, data.len()), (mime::IMAGE_PNG, 7));
+    }
 
     #[test]
     fn pinning_the_games_message_keeps_everyone_elses_pins() {
