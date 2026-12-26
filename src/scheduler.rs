@@ -56,14 +56,15 @@ impl Start for Spawn {
         let (ctx, client) = (self.ctx.clone(), self.client.clone());
         let handle = match game {
             Game::Slot(slot) => tokio::spawn(async move {
-                if let Err(e) = crate::game::start_round(ctx, client, false, Some(slot), None).await
+                if let Err(e) =
+                    crate::game::start_round(ctx, client, false, Some(slot), None, None).await
                 {
                     error!("Game error: {e}");
                 }
             }),
             Game::Once(overrides) => tokio::spawn(async move {
                 if let Err(e) =
-                    crate::game::start_round(ctx, client, false, None, Some(overrides)).await
+                    crate::game::start_round(ctx, client, false, None, Some(overrides), None).await
                 {
                     error!("One-time game error: {e}");
                 }

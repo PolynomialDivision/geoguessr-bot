@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::Result;
 use chrono::{Datelike as _, TimeZone as _, Timelike as _};
 use matrix_sdk::ruma::OwnedUserId;
@@ -98,17 +100,20 @@ async fn bot_reply(
 // ── !startgeo ─────────────────────────────────────────────────────────────────
 
 async fn cmd_startgeo(ctx: &BotContext) -> Result<Option<String>> {
-    {
-        let ag = ctx.active_game.lock().await;
-        if ag.is_some() {
-            return Ok(Some("⚠️ A game is already in progress!".to_owned()));
-        }
+    // the game is this round's from here on (BotContext::playing): a second start is refused
+    // also in the seconds before the first image is out
+    let in_progress = || Ok(Some("⚠️ A game is already in progress!".to_owned()));
+    if ctx.active_game.lock().await.is_some() {
+        return in_progress();
     }
+    let Ok(playing) = Arc::clone(&ctx.playing).try_lock_owned() else {
+        return in_progress();
+    };
 
     let ctx2 = ctx.clone();
     let client = ctx.client.clone();
     let handle = tokio::spawn(async move {
-        if let Err(e) = game::start_round(ctx2, client, true, None, None).await {
+        if let Err(e) = game::start_round(ctx2, client, true, None, None, Some(playing)).await {
             error!("Manual game error: {e}");
         }
     });

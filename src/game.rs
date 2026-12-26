@@ -218,12 +218,28 @@ struct OpenedGuess {
 
 // ── Round entry point ─────────────────────────────────────────────────────────
 
+/// The game is one round's at a time ([`BotContext::playing`]).
+pub type Playing = tokio::sync::OwnedMutexGuard<()>;
+
+/// The game for this round: at once when no other plays; a round whose join phase ended
+/// during a game started by hand waits for that game's end instead of playing beside it.
+async fn playing(ctx: &BotContext) -> Playing {
+    if let Ok(playing) = Arc::clone(&ctx.playing).try_lock_owned() {
+        return playing;
+    }
+    info!("GeoGuessr: another game is still running, this round starts after it");
+    Arc::clone(&ctx.playing).lock_owned().await
+}
+
+/// A round: its join phase (a scheduled one), then the game. `playing`: the game is the
+/// round's already (`!startgeo` took it before it answered).
 pub async fn start_round(
     ctx: BotContext,
     client: Client,
     manual: bool,
     slot: Option<String>,
     overrides: Option<GameOverrides>,
+    playing: Option<Playing>,
 ) -> anyhow::Result<()> {
     let room = match client.get_room(&ctx.room_id) {
         Some(r) => r,
@@ -374,6 +390,12 @@ pub async fn start_round(
         sorted
     } else {
         Vec::new()
+    };
+
+    // ── One game at a time ────────────────────────────────────────────────────
+    let _playing = match playing {
+        Some(playing) => playing,
+        None => self::playing(&ctx).await,
     };
 
     // ── Pre-fetch + pop images upfront ────────────────────────────────────────
@@ -2622,6 +2644,7 @@ pub async fn resume_active_round(ctx: BotContext, client: Client, ar: ActiveRoun
             return;
         }
     };
+    let _playing = playing(&ctx).await;
 
     // Rebuild sorted participant list from persisted state.
     let mut participants: Vec<OwnedUserId> = ar
@@ -2835,6 +2858,7 @@ pub async fn resume_pending_join(ctx: BotContext, client: Client, pj: PendingJoi
     .ok();
 
     // Pre-fetch and run images.
+    let _playing = playing(&ctx).await;
     prefetch_if_needed(&ctx, n + 2).await;
 
     let round_id = match ctx

@@ -87,6 +87,12 @@ pub struct BotContext {
     pub admin_users: HashSet<OwnedUserId>,
     pub room_id: OwnedRoomId,
     pub active_game: Arc<Mutex<Option<ActiveGame>>>,
+    /// One game at a time: held by the round that plays (from before its images are picked
+    /// until its summary), not during a join phase. `active_game` alone did not say it: it is
+    /// set only when the first image goes out, so a second `!startgeo` in those seconds, or a
+    /// scheduled round whose join phase ended during a game started by hand, ran beside the
+    /// first and both wrote the one `active_game`.
+    pub playing: Arc<Mutex<()>>,
     /// The zone of the game times and the monthly board: `[schedule] timezone`, else `TZ`, else
     /// Europe/Berlin (`Zone::or_env`).
     pub zone: Zone,
@@ -248,6 +254,7 @@ async fn main() -> Result<()> {
         admin_users: bot.admins().clone(),
         room_id: room_id.clone(),
         active_game: Arc::new(Mutex::new(None)),
+        playing: Arc::new(Mutex::new(())),
         zone,
         client: client.clone(),
         db,

@@ -76,6 +76,7 @@ async fn geo_bot_looking_up_at(nominatim: &str) -> Geo {
         admin_users: bot.admins().clone(),
         room_id: room(GAME).to_owned(),
         active_game: Arc::new(Mutex::new(None)),
+        playing: Arc::new(Mutex::new(())),
         zone,
         client: bot.client.clone(),
         db,
@@ -470,6 +471,31 @@ async fn two_guesses_just_before_the_end_count_though_one_place_takes_longer_tha
 /// sends), from a resident and an admin in the game room and from the admin in their direct
 /// chat, through the pipeline. Commands that would start a game or fetch places are asked only
 /// by the resident (refused).
+/// A round started by hand a moment ago holds the game while it picks its images (none is out
+/// yet, so no game is "active"): a second start is refused, not run beside it.
+#[tokio::test]
+async fn a_second_start_before_the_first_round_has_its_images_out_is_refused() {
+    let geo = geo_bot().await;
+    let first = Arc::clone(&geo.ctx.playing).try_lock_owned().unwrap();
+    geo.deliver(
+        GAME,
+        vec![from(GAME, ADMIN)
+            .text_msg("!startgeo")
+            .event_id(event_id!("$again"))
+            .into_raw_sync()],
+    )
+    .await;
+    assert_eq!(
+        geo.sent().await,
+        [line(GAME, "⚠️ A game is already in progress!", "m.thread")]
+    );
+    assert!(
+        geo.ctx.round_abort.lock().await.is_none(),
+        "no second round"
+    );
+    drop(first);
+}
+
 #[tokio::test]
 async fn every_command_and_its_misspellings_get_the_same_answer() {
     let geo = geo_bot().await;
