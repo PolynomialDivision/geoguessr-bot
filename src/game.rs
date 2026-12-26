@@ -261,10 +261,11 @@ pub async fn start_round(
         .as_ref()
         .and_then(|o| o.reminder_before_secs)
         .unwrap_or(ctx.config.schedule.reminder_before_secs);
-    let answer_timeout_secs_cfg = overrides
-        .as_ref()
-        .and_then(|o| o.answer_timeout_secs)
-        .unwrap_or(ctx.config.schedule.answer_timeout_secs);
+    // the round's own, else what `!setschedule timeout=` set, else the config
+    let answer_timeout_secs_cfg = match overrides.as_ref().and_then(|o| o.answer_timeout_secs) {
+        Some(secs) => secs,
+        None => ctx.effective_answer_timeout().await,
+    };
 
     // ── Join phase (scheduled only) ───────────────────────────────────────────
     // When reminder_before_secs > 0, post a "who wants to play?" message,
